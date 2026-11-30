@@ -42,6 +42,20 @@ func TestCreateMCPOAuthPendingStateRejectsIncompleteStaticCredential(t *testing.
 	}
 }
 
+func TestCreateMCPOAuthPendingStateFailsClosedWithoutStorage(t *testing.T) {
+	c := newFenceTestClient(t, true)
+	seedFenceTestCredential(t, c, fenceTestEntry, fenceTestSecrets("client-1", "secret-1", "generation-1"))
+	c.storageClient = nil
+
+	err := c.CreateMCPOAuthPendingStateWithTunnel(t.Context(), fenceTestUser, fenceTestUser, fenceTestMCPID, fenceTestURL, "", "request-1", fenceTestEntry, "state-1", "verifier-1", "", &oauth2.Config{ClientID: "client-1", ClientSecret: "secret-1"})
+	if err == nil {
+		t.Fatal("create pending state succeeded without a storage client; the catalog fence was skipped")
+	}
+	if _, err := c.GetMCPOAuthPendingState(t.Context(), "state-1"); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("pending state was stored without a storage client: %v", err)
+	}
+}
+
 func createFenceTestPendingState(t *testing.T, c *Client, catalogEntryName, state string) (*types.MCPOAuthPendingState, *oauth2.Config) {
 	t.Helper()
 	conf := &oauth2.Config{ClientID: "client-1", ClientSecret: "secret-1"}
