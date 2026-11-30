@@ -369,6 +369,9 @@ func (c *Client) mcpCatalogEntryName(ctx context.Context, mcpID string) (string,
 }
 
 func (c *Client) mcpCatalogEntry(ctx context.Context, entryName string) (*v1.MCPServerCatalogEntry, error) {
+	if c.storageClient == nil {
+		return nil, fmt.Errorf("storage client is unavailable")
+	}
 	var entry v1.MCPServerCatalogEntry
 	if err := c.storageClient.Get(ctx, kclient.ObjectKey{Namespace: system.DefaultNamespace, Name: entryName}, &entry); err != nil {
 		return nil, err

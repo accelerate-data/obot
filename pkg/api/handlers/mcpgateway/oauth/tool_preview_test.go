@@ -70,12 +70,19 @@ func TestToolPreviewAuthDetectsLateChallenge(t *testing.T) {
 			}))
 			t.Cleanup(remote.Close)
 			base = remote.URL
-			storage := vmcpConsentStorage()
-			gateway := vmcpConsentGateway(t)
+			// A static OAuth credential exists only for a static-OAuth catalog
+			// entry, and the pending-state fence reads that entry.
+			storage := vmcpConsentStorage(&v1.MCPServerCatalogEntry{
+				Namespace: system.DefaultNamespace, Name: "source",
+				Spec: v1.MCPServerCatalogEntrySpec{Manifest: types.MCPServerCatalogEntryManifest{
+					RemoteConfig: &types.RemoteCatalogConfig{FixedURL: base + "/mcp", StaticOAuthRequired: true},
+				}},
+			})
+			gateway := vmcpConsentGatewayWithStorage(t, storage)
 			require.NoError(t, gateway.UpsertCredential(t.Context(), gatewaytypes.Credential{
 				Context: system.MCPOAuthCredentialName("source"),
 				Name:    system.StaticOAuthCredentialName,
-				Secrets: map[string]string{"CLIENT_ID": "preview-client", "CLIENT_SECRET": "secret"},
+				Secrets: map[string]string{"CLIENT_ID": "preview-client", "CLIENT_SECRET": "secret", "MCP_URL": base + "/mcp", "GENERATION": "1"},
 			}))
 			tokens := mcp.NewGlobalTokenStore(gateway)
 			manager, err := mcp.NewSessionManager(t.Context(), false, false, tokens, nil, "http://obot.example", 8080,

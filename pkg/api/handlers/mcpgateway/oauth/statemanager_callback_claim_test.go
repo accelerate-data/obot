@@ -154,7 +154,10 @@ func TestPublicDynamicOAuthCallbackRejectsUnusableState(t *testing.T) {
 			storeDynamicCallbackState(t, gateway, provider.URL, "callback-state")
 			tc.unusable(t, gateway, database)
 
-			server := newUnauthenticatedStaticOAuthCallbackServer(t, gateway)
+			// The callback binds ownership before claiming the state, so the
+			// request comes from the state's owner: a stranger is refused by
+			// that check and never reaches the claim this test is about.
+			server := newOwnerStaticOAuthCallbackServer(t, gateway, "user")
 			assertSafeStaticOAuthCallbackFailure(t, server, "/oauth/mcp/callback?state=callback-state&code=valid-code", http.StatusBadRequest, "callback-state", "valid-code")
 			if got := provider.exchanges.Load(); got != 0 {
 				t.Fatalf("provider token exchanges = %d, want 0", got)

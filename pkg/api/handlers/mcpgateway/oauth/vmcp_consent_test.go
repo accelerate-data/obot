@@ -247,6 +247,13 @@ func (f failingControllerBackend) Trigger(context.Context, schema.GroupVersionKi
 // so a notification always carries the namespaced MCPServer key (VD-4889).
 func vmcpConsentGateway(t *testing.T, controllerBackends ...nahbackend.Trigger) *gatewayclient.Client {
 	t.Helper()
+	return vmcpConsentGatewayWithStorage(t, nil, controllerBackends...)
+}
+
+// vmcpConsentGatewayWithStorage gives the gateway client a storage client, which
+// the catalog credential-generation fence reads the catalog entry from.
+func vmcpConsentGatewayWithStorage(t *testing.T, storageClient kclient.Client, controllerBackends ...nahbackend.Trigger) *gatewayclient.Client {
+	t.Helper()
 	services, err := ssservices.New(ssservices.Config{DSN: "sqlite://:memory:"})
 	require.NoError(t, err)
 	db, err := gatewaydb.New(services.DB.DB, services.DB.SQLDB, true)
@@ -257,7 +264,7 @@ func vmcpConsentGateway(t *testing.T, controllerBackends ...nahbackend.Trigger) 
 		controllerBackend = controllerBackends[0]
 	}
 
-	client := gatewayclient.New(t.Context(), db, nil, nil, controllerBackend, time.Hour, 10, 90, 90, 90, true)
+	client := gatewayclient.New(t.Context(), db, storageClient, nil, controllerBackend, time.Hour, 10, 90, 90, 90, true)
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
 	return client
 }
