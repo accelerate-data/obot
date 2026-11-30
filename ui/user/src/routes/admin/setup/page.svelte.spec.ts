@@ -21,7 +21,7 @@ const localProvider: AuthProvider = {
 	port: 0,
 	configured: false,
 	missingConfigurationParameters: [],
-	missingEntitlements: [],
+	entitlementsMissing: false,
 	namespace: 'default'
 };
 
@@ -78,7 +78,7 @@ async function renderSetupPage(
 ) {
 	const profile = createMockProfile([Group.ADMIN]);
 	if (profileOverrides.bootstrap !== false) {
-		profile.username = 'bootstrap';
+		profile.currentAuthProvider = 'bootstrap';
 		profile.isBootstrapUser = () => true;
 	}
 

@@ -180,3 +180,7 @@ func (f fixedInstanceResolver) ServerForActionWithConnectIDAllowMissingConfig(co
 func (f fixedOAuthChecker) CheckForMCPAuth(api.Context, v1.MCPServer, mcp.ServerConfig, string, string, string) (string, error) {
 	return f.url, f.err
 }
+
+func (f fixedOAuthChecker) CheckForMCPToolAuth(api.Context, v1.MCPServer, mcp.ServerConfig, string, string, string) (string, error) {
+	return f.url, f.err
+}

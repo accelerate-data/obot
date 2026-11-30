@@ -44,6 +44,10 @@ func (b *startupTimeoutCtxCapturingBackend) shutdownServer(context.Context, stri
 
 func (b *startupTimeoutCtxCapturingBackend) transformObotHostname(url string) string { return url }
 
+func (b *startupTimeoutCtxCapturingBackend) listToolPreviewServers(context.Context) ([]toolPreviewServer, error) {
+	return nil, nil
+}
+
 func (b *startupTimeoutCtxCapturingBackend) remoteConfig(globalConfig RemoteMCPURLValidationConfig) (RemoteMCPURLValidationConfig, []string) {
 	return globalConfig, nil
 }

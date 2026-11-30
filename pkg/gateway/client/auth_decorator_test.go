@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/obot-platform/obot/apiclient/types"
+
 	"k8s.io/apiserver/pkg/authentication/authenticator"
 	"k8s.io/apiserver/pkg/authentication/user"
 )
@@ -49,8 +51,9 @@ func (s staticAuthenticator) AuthenticateRequest(*http.Request) (*authenticator.
 	return s.response, true, nil
 }
 
-func unlimitedUserLimitProvider() UserLimitProvider {
-	return userLimitProviderFunc(func(context.Context) (UserLimit, error) {
-		return UserLimit{Unlimited: true}, nil
+// unlimitedUserLimitProvider grants entitlements with no user cap; a nil Users count is unlimited.
+func unlimitedUserLimitProvider() EntitlementProvider {
+	return entitlementsFunc(func(context.Context) (types.Entitlements, error) {
+		return types.Entitlements{}, nil
 	})
 }

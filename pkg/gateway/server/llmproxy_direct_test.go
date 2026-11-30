@@ -218,17 +218,16 @@ func TestDirectPublicInferenceStreaming(t *testing.T) {
 				done := make(chan error, 1)
 				go func() { done <- proxy.proxy(apiReq) }()
 				if failure != "before" {
+					// A flush failure can complete the handler before this goroutine observes the flush.
 					select {
 					case <-w.first:
-					case err := <-done:
-						t.Fatalf("handler ended before first flush: %v body %s", err, w.Body.String())
 					case <-time.After(5 * time.Second):
 						t.Fatal("first event was not incremental")
 					}
 					if failure != "flush" {
 						select {
-						case <-done:
-							t.Fatal("handler completed before producer released")
+						case err := <-done:
+							t.Fatalf("handler completed before producer released, %v", err)
 						default:
 						}
 					}
@@ -506,7 +505,7 @@ func TestDirectMountedFlushFailure(t *testing.T) {
 				return &authenticator.Response{User: principal}, true, nil
 			}))
 			server := apiServer.NewServer(req.Storage, c, nil, system.DefaultNamespace, authentication,
-				authz.NewAuthorizer(c, req.Storage, req.Storage, false, nil, nil, nil), nil, logger, limiter, "http://obot.test", nil, &license.Provider{})
+				authz.NewAuthorizer(c, req.Storage, req.Storage, false, nil, nil, nil), nil, logger, limiter, "http://obot.test", "http://obot.test", nil, &license.Provider{})
 			server.HandleFunc("POST /api/llm-proxy/v1/{path...}", func(req api.Context) error {
 				req.SetPathValue("path", "v1/"+req.PathValue("path"))
 				return proxy.proxy(req)

@@ -171,9 +171,10 @@ func (h *Helper) newModelGrants() *modelGrants {
 		aliasModels:    h.getAliasModels(),
 		eligibleModels: make(map[string]*v1.Model),
 	}
+	// Retained legacy records are recovery data, including under wildcard grants.
 	for _, obj := range h.modelIndexer.List() {
 		model, ok := obj.(*v1.Model)
-		if !ok || !IsAllowedModelUsage(model.Spec.Manifest.Usage) {
+		if !ok || !IsAllowedModelUsage(model.Spec.Manifest.Usage) || system.IsLegacyModelProvider(model.Spec.Manifest.ModelProvider) {
 			continue
 		}
 		g.eligibleModels[model.Name] = model
@@ -339,6 +340,9 @@ func (h *Helper) ResolveModelReference(ctx context.Context, client kclient.Clien
 	var model *v1.Model
 	switch resolved := resolved.(type) {
 	case *v1.DefaultModelAlias:
+		if types.IsRemovedDefaultModelAlias(resolved.Spec.Manifest.Alias) {
+			return nil, apierrors.NewBadRequest(fmt.Sprintf("default model alias %q has been removed; use a concrete gateway model name", reference))
+		}
 		if resolved.Spec.Manifest.Model == "" {
 			return nil, fmt.Errorf("default model alias %q is not configured", reference)
 		}

@@ -561,6 +561,15 @@ func discoverOAuthMetadata(ctx context.Context, client *http.Client, baseURL, re
 		return oauthMetadataDiscovery{}, false, nil
 	}
 
+	// Some servers (e.g. Vercel) only issue refresh tokens for offline_access but leave it out of the
+	// resource's scopes, so request it whenever the authorization server supports refreshing.
+	// An empty scope is left alone so the server's default scopes still apply.
+	if scope != "" && !slices.Contains(strings.Fields(scope), "offline_access") &&
+		slices.Contains(authorizationServerMetadata.ScopesSupported, "offline_access") &&
+		slices.Contains(authorizationServerMetadata.GrantTypesSupported, "refresh_token") {
+		scope += " offline_access"
+	}
+
 	var rawAuthorizationServerMetadata struct {
 		RegistrationEndpoint string `json:"registration_endpoint"`
 	}
@@ -648,14 +657,7 @@ func (o *oauth) resolveClientInfo(ctx context.Context, serverName string, discov
 	authorizationServerMetadata := discovery.AuthorizationServerMetadata
 	protectedResourceMetadata := discovery.ProtectedResourceMetadata
 
-	if authorizationServerMetadata.ClientIDMetadataDocumentSupported && o.clientIDMetadataDocument != "" {
-		slog.Info("using oauth client ID metadata document", "server", serverName, "client_id", o.clientIDMetadataDocument)
-		return clientRegistrationResponse{
-			ClientID: o.clientIDMetadataDocument,
-		}, false, nil
-	}
-
-	// Before trying to register a client, check if there is a static client configuration.
+	// Prefer configured static credentials: CIMD support does not guarantee the upstream accepts our document URL.
 	var (
 		clientInfo clientRegistrationResponse
 		lookupErr  error
@@ -677,7 +679,14 @@ func (o *oauth) resolveClientInfo(ctx context.Context, serverName string, discov
 			"has_client_secret", clientInfo.ClientSecret != "")
 	}
 
-	// If we didn't get a result from the lookup, register a client dynamically.
+	if authorizationServerMetadata.ClientIDMetadataDocumentSupported && o.clientIDMetadataDocument != "" {
+		slog.Info("using oauth client ID metadata document", "server", serverName, "client_id", o.clientIDMetadataDocument)
+		return clientRegistrationResponse{
+			ClientID: o.clientIDMetadataDocument,
+		}, false, nil
+	}
+
+	// Without static credentials or CIMD, register a client dynamically.
 	clientInfo, err := registerOAuthClient(ctx, o.httpClient, serverName, authorizationServerMetadata, discovery.ClientRegistration)
 	if err != nil {
 		slog.Warn("oauth dynamic client registration failed",

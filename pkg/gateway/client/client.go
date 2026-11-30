@@ -56,6 +56,8 @@ type Client struct {
 	auditLock                 sync.Mutex
 	auditPersistLock          sync.Mutex
 	auditBuffer               []types.MCPAuditLog
+	mcpAuditDisabled          bool
+	auditBodies               auditBodyState
 	kickAuditPersist          chan struct{}
 	enforcementLock           sync.Mutex
 	enforcementPersistLock    sync.Mutex
@@ -78,16 +80,20 @@ type Client struct {
 	serviceAccountCacheTTL    time.Duration
 	deviceCreationLock        sync.Mutex
 	auditLogCleanupInterval   time.Duration
+	auditLogRetentionDays     int
+	llmAuditLogRetentionDays  int
 	auditLogDeleteBatchSize   int
 	deviceScanCleanupInterval time.Duration
+	deviceScanRetentionDays   int
 	deviceScanDeleteBatchSize int
 	mcpOAuthTokenTrigger      func(context.Context, string) error
 	groupRefresh              singleflight.Group
 	groupCooldown             groupRefreshCooldown
 	kickLifecycleDelivery     chan struct{}
-	// claudeProvisionGateSlot admits one caller at a time to WithClaudeProvisionLock.
-	claudeProvisionGateOnce sync.Once
-	claudeProvisionGateSlot chan struct{}
+	// lockGates admit one caller in this process at a time to each lock taken with withGate.
+	lockGates sync.Map
+	// startOnce keeps StartCleanups from starting the cleanups more than once.
+	startOnce sync.Once
 }
 
 func New(ctx context.Context, db *db.DB, storageClient kclient.Client, encryptionConfig *encryptionconfig.EncryptionConfiguration, controllerBackend nahbackend.Trigger, auditLogPersistenceInterval time.Duration, auditLogBatchSize, auditLogRetentionDays, llmAuditLogRetentionDays, deviceScanRetentionDays int, llmAuditEnabled bool) *Client {
@@ -112,8 +118,11 @@ func New(ctx context.Context, db *db.DB, storageClient kclient.Client, encryptio
 		llmAuditBatchSize:         defaultLLMAuditLogBatchSize,
 		llmAuditEnabled:           llmAuditEnabled,
 		auditLogCleanupInterval:   defaultAuditLogCleanupInterval,
+		auditLogRetentionDays:     auditLogRetentionDays,
+		llmAuditLogRetentionDays:  llmAuditLogRetentionDays,
 		auditLogDeleteBatchSize:   defaultAuditLogDeleteBatchSize,
 		deviceScanCleanupInterval: defaultDeviceScanCleanupInterval,
+		deviceScanRetentionDays:   deviceScanRetentionDays,
 		deviceScanDeleteBatchSize: defaultDeviceScanDeleteBatchSize,
 		kickLifecycleDelivery:     make(chan struct{}, 1),
 	}
@@ -126,14 +135,24 @@ func New(ctx context.Context, db *db.DB, storageClient kclient.Client, encryptio
 		// a bare key or an MCPServerInstance name (VD-4889).
 		c.mcpOAuthTokenTrigger = mcptrigger.OwningServerTrigger(storageClient, controllerBackend)
 	}
-	go c.runPendingStateCleanup(ctx)
-	go c.runTokenCleanup(ctx)
 	go c.runAPIKeyCacheCleanup(ctx)
-	go c.runRetentionCleanup(ctx, auditLogRetentionDays, llmAuditLogRetentionDays)
-	go c.runDeviceScanCleanup(ctx, deviceScanRetentionDays)
 	go c.runUserLifecycleEventDelivery(ctx)
-	go c.runSCIMGroupDeletionMarkExpiry(ctx)
 	return c
+}
+
+// StartCleanups starts the loops that delete expired and retained data from the database. Only one replica needs to
+// run them, so the controller starts them once this replica is elected leader. Calling it again does nothing.
+// Egress audit logs are kept for egressAuditLogRetentionDays, or forever when it's 0.
+func (c *Client) StartCleanups(ctx context.Context, entitlements EntitlementProvider, egressAuditLogRetentionDays int) {
+	c.startOnce.Do(func() {
+		go c.runPendingStateCleanup(ctx)
+		go c.runTokenCleanup(ctx)
+		go c.runRetentionCleanup(ctx, entitlements)
+		go c.runDeviceScanCleanup(ctx, c.deviceScanRetentionDays)
+		go c.runEgressAuditCleanup(ctx, egressAuditLogRetentionDays)
+		go c.runLocalAuthSessionCleanup(ctx)
+		go c.runSCIMGroupDeletionMarkExpiry(ctx)
+	})
 }
 
 func (c *Client) Close() error {

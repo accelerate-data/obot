@@ -300,7 +300,7 @@ func TestRevokeVMCPUserOAuthCredentialsScopesGrantAndFencesLateCallback(t *testi
 		}
 	}
 	const callbackState = "offboarding-pending-state"
-	require.NoError(t, gatewayClient.CreateMCPOAuthPendingState(t.Context(), targetUser, component.Name, "https://mcp.example/", "", "", callbackState, "verifier", "https://mcp.example/", &oauth2.Config{}))
+	require.NoError(t, gatewayClient.CreateMCPOAuthPendingState(t.Context(), targetUser, targetUser, component.Name, "https://mcp.example/", "", "", callbackState, "verifier", "https://mcp.example/", &oauth2.Config{}))
 	pending, err := gatewayClient.GetMCPOAuthPendingState(t.Context(), callbackState)
 	require.NoError(t, err)
 
@@ -580,6 +580,10 @@ func TestAggregateComponentServersForActionVMCPUsesServerConfigComponents(t *tes
 
 func newRecordingMCPAuthChecker(oauthURL string) *recordingMCPAuthChecker {
 	return &recordingMCPAuthChecker{oauthURL: oauthURL}
+}
+
+func (c *recordingMCPAuthChecker) CheckForMCPToolAuth(req api.Context, server v1.MCPServer, config mcp.ServerConfig, userID, mcpID, authRequestID string) (string, error) {
+	return c.CheckForMCPAuth(req, server, config, userID, mcpID, authRequestID)
 }
 
 func (c *recordingMCPAuthChecker) CheckForMCPAuth(_ api.Context, server v1.MCPServer, config mcp.ServerConfig, _, _, _ string) (string, error) {

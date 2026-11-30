@@ -202,7 +202,7 @@ export interface ProviderKey {
 	description?: string;
 	azure_key_config?: Record<string, unknown>;
 	vertex_key_config?: Record<string, unknown>;
-	bedrock_key_config?: Record<string, unknown>;
+	bedrock_mantle_key_config?: Record<string, unknown>;
 	vllm_key_config?: Record<string, unknown>;
 	ollama_key_config?: Record<string, unknown>;
 	sgl_key_config?: Record<string, unknown>;
@@ -353,6 +353,13 @@ export async function listRoutingRules(opts?: Opts): Promise<RoutingRule[]> {
 		rules: RoutingRule[] | null;
 	};
 	return resp.rules ?? [];
+}
+
+export async function getRoutingRule(id: string, opts?: Opts): Promise<RoutingRule> {
+	const resp = (await doGet(`${B}/governance/routing-rules/${encodeURIComponent(id)}`, opts)) as {
+		rule: RoutingRule;
+	};
+	return resp.rule;
 }
 
 export async function createRoutingRule(rule: RoutingRule, opts?: Opts): Promise<RoutingRule> {

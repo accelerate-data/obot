@@ -205,6 +205,7 @@ func newUnauthenticatedStaticOAuthCallbackServer(t *testing.T, gateway *gatewayc
 		auditLogger,
 		limiter,
 		"https://obot.example",
+		"https://obot.example",
 		nil,
 		licenseProvider,
 	)

@@ -138,13 +138,13 @@ These connections only happen when you configure the feature, and go to the dest
 
 | Feature | Destination |
 |---|---|
-| [Auth providers](../configuration/auth-providers.md) | Your identity provider: GitHub, Google, Entra, Okta, JumpCloud, Keycloak, or Auth0 |
+| [Auth providers](../configuration/auth-providers.md) | Your identity provider: GitHub, Google, Entra, Okta, JumpCloud, Keycloak, PingFederate, or Auth0 |
 | [LLM gateway providers](../configuration/model-providers.md) | The configured model API, for example `api.openai.com`, `api.anthropic.com`, Azure OpenAI and Azure AI Foundry endpoints, or `bedrock-mantle.<region>.api.aws` |
 | [Guardrails](../functionality/guardrails.md) | The guardrail service you configure, such as Lakera, Azure AI Content Safety, Google Model Armor, or a self-hosted Presidio. LLM judge guardrails use the LLM gateway's providers. |
 | Remote MCP servers | The server's URL, plus its OAuth authorization server for discovery, dynamic client registration, and token exchange |
 | MCP catalogs and skill repositories added by an admin | The repository host over HTTPS, usually `github.com`, `gitlab.com`, or `bitbucket.org`. For GitHub and GitLab, Obot also calls `api.github.com` or `gitlab.com/api/v4` to check the repository size before cloning. |
 | OAuth clients connecting to Obot | The client's Client ID Metadata Document URL and `jwks_uri`, when the client uses them |
-| [Encryption providers](../configuration/encryption-providers/overview.md) | AWS KMS, Google Cloud KMS, or Azure Key Vault. Obot doesn't start if the provider can't be reached. |
+| [Encryption providers](../security/credentials.md) | AWS KMS, Google Cloud KMS, or Azure Key Vault. Obot doesn't start if the provider can't be reached. |
 | Audit log storage and exports | Amazon S3 or an S3-compatible endpoint, Google Cloud Storage, or Azure Blob Storage |
 | Image pull secrets for Amazon ECR (Kubernetes only) | AWS STS and ECR, about an hour before each token expires |
 | MCP server egress control (Kubernetes only) | The Helm repository in `OBOT_SERVER_MCPNETWORK_POLICY_PROVIDER_CHART_REPO`, at startup. Obot doesn't start if it can't fetch the chart. Set `OBOT_SERVER_MCPNETWORK_POLICY_PROVIDER_CHART_PATH` to use a local chart instead. |
@@ -166,26 +166,24 @@ The UI works without them, with fallback fonts and missing icons.
 
 The Obot server honors the standard `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` environment variables for its own
 requests, including license validation, update checks, catalog and skill syncs, model pricing, the LLM gateway's
-calls to every provider, and remote MCP servers. The encryption providers and Claude Environments also receive them.
+calls to every provider, and remote MCP servers. Auth providers, the encryption providers, and Claude Environments
+also receive them, along with the `SSL_CERT_FILE` and `SSL_CERT_DIR` CA bundle variables. Claude Environments also
+receive `NODE_EXTRA_CA_CERTS`.
 Obot sets the proxy on every LLM gateway provider, unless `NO_PROXY` excludes the provider's endpoint or the provider
 has its own proxy.
 
 Some connections don't go through the proxy:
 
-- **Auth providers** run as separate processes that don't inherit the proxy variables.
 - **MCP servers** don't receive the proxy variables. Set them in each MCP server's environment if they need them.
 - **Image pulls** use your container runtime's proxy configuration, not Obot's.
-
-Proxy support for auth providers and MCP servers is coming soon.
 
 Remote MCP servers, MCP OAuth, OpenAPI imports, and catalogs fetched from a plain URL go through Obot's
 protection against requests to local and private networks. For those connections:
 
 - Obot resolves the destination hostname with its own DNS before sending the request through the proxy, so it needs
   DNS resolution for external hosts.
-- A proxy on a private IP address is blocked unless `OBOT_SERVER_DISALLOW_PRIVATE_IPMCP` is `false`, and a proxy on
-  localhost is blocked unless `OBOT_SERVER_DISALLOW_LOCALHOST_MCP` is `false`. Either setting also allows remote MCP
-  servers on those addresses.
+- The proxy itself may be on localhost or a private IP address. Obot checks the destination of each request, not the
+  address of the proxy it goes through.
 
 License validation, update checks, model pricing, and Git clones don't have these restrictions.
 

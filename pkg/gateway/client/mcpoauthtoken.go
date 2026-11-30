@@ -891,11 +891,11 @@ func (c *Client) deleteChangedMCPOAuthPendingState(ctx context.Context, hashedSt
 // catalog credential-generation fence uses CreateMCPOAuthPendingStateWithTunnel:
 // both take the same number of strings, so a fork-order call here would compile
 // and silently bind the auth request as the tunnel.
-func (c *Client) CreateMCPOAuthPendingState(ctx context.Context, userID, mcpID, mcpURL, tunnelName, oauthAuthRequestID, state, verifier, resourceURL string, oauthConf *oauth2.Config, upstreamChallenge ...string) error {
-	return c.CreateMCPOAuthPendingStateWithTunnel(ctx, userID, mcpID, mcpURL, tunnelName, oauthAuthRequestID, "", state, verifier, resourceURL, oauthConf, upstreamChallenge...)
+func (c *Client) CreateMCPOAuthPendingState(ctx context.Context, userID, initiatorUserID, mcpID, mcpURL, tunnelName, oauthAuthRequestID, state, verifier, resourceURL string, oauthConf *oauth2.Config, upstreamChallenge ...string) error {
+	return c.CreateMCPOAuthPendingStateWithTunnel(ctx, userID, initiatorUserID, mcpID, mcpURL, tunnelName, oauthAuthRequestID, "", state, verifier, resourceURL, oauthConf, upstreamChallenge...)
 }
 
-func (c *Client) CreateMCPOAuthPendingStateWithTunnel(ctx context.Context, userID, mcpID, mcpURL, tunnelName, oauthAuthRequestID, catalogEntryName, state, verifier, resourceURL string, oauthConf *oauth2.Config, upstreamChallenge ...string) error {
+func (c *Client) CreateMCPOAuthPendingStateWithTunnel(ctx context.Context, userID, initiatorUserID, mcpID, mcpURL, tunnelName, oauthAuthRequestID, catalogEntryName, state, verifier, resourceURL string, oauthConf *oauth2.Config, upstreamChallenge ...string) error {
 	generation := ""
 	staticOAuth := false
 	if catalogEntryName != "" {
@@ -931,6 +931,7 @@ func (c *Client) CreateMCPOAuthPendingStateWithTunnel(ctx context.Context, userI
 		State:                       state,
 		Verifier:                    verifier,
 		UserID:                      userID,
+		InitiatorUserID:             initiatorUserID,
 		MCPID:                       mcpID,
 		URL:                         mcpURL,
 		ResourceURL:                 resourceURL,
