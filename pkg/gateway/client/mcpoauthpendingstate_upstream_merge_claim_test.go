@@ -3,8 +3,10 @@ package client
 // Fork-only guarantees that meet upstream v0.28.0 code (VD-7833): the fork's
 // callback claim must also hide a state from upstream's live-attempt lookup, and
 // the fork's commit paths must carry upstream's challenge onto the stored grant.
-// Kept in its own file so an upstream sync cannot drop these tests by merging over
-// a shared one.
+// Upstream v0.28.2 inserted initiatorUserID beside userID in the fork's create
+// signatures, where a swapped or shifted argument still compiles, so the stored
+// state must round-trip every positional value. Kept in its own file so an
+// upstream sync cannot drop these tests by merging over a shared one.
 
 import (
 	"testing"
@@ -30,6 +32,26 @@ func TestFindMCPOAuthPendingStateIgnoresClaimedState(t *testing.T) {
 
 	_, err = client.FindMCPOAuthPendingState(t.Context(), "user", "component", "https://provider/mcp", "request", "challenge")
 	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+}
+
+func TestCreateMCPOAuthPendingStateWithTunnelStoresEachPositionalValue(t *testing.T) {
+	c := newFenceTestClient(t, true)
+	seedFenceTestCredential(t, c, fenceTestEntry, fenceTestSecrets("client-1", "secret-1", "generation-1"))
+
+	require.NoError(t, c.CreateMCPOAuthPendingStateWithTunnel(t.Context(), "owner-user", "initiator-user", fenceTestMCPID, fenceTestURL, "tunnel-1", "request-1", fenceTestEntry, "state-1", "verifier-1", "https://resource.example", &oauth2.Config{ClientID: "client-1", ClientSecret: "secret-1"}, "challenge-1"))
+
+	pending, err := c.GetMCPOAuthPendingState(t.Context(), "state-1")
+	require.NoError(t, err)
+	require.Equal(t, "owner-user", pending.UserID)
+	require.Equal(t, "initiator-user", pending.InitiatorUserID)
+	require.Equal(t, fenceTestMCPID, pending.MCPID)
+	require.Equal(t, fenceTestURL, pending.URL)
+	require.Equal(t, "tunnel-1", pending.TunnelName)
+	require.Equal(t, "request-1", pending.OAuthAuthRequestID)
+	require.Equal(t, fenceTestEntry, pending.CatalogEntryName)
+	require.Equal(t, "verifier-1", pending.Verifier)
+	require.Equal(t, "https://resource.example", pending.ResourceURL)
+	require.Equal(t, "generation-1", pending.CatalogCredentialGeneration)
 }
 
 func TestCommitMCPOAuthPendingStateTokenKeepsUpstreamChallenge(t *testing.T) {
