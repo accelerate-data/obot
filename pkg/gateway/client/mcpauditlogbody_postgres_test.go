@@ -31,6 +31,7 @@ func newPostgresAuditBodyTestClients(t *testing.T, replicas int) []*Client {
 	}
 	schema := "obot_audit_body_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	if err := admin.DB.DB.Exec("CREATE SCHEMA " + schema).Error; err != nil {
+		admin.DB.Close()
 		_ = admin.DB.SQLDB.Close()
 		t.Fatalf("failed to create schema: %v", err)
 	}
@@ -38,6 +39,7 @@ func newPostgresAuditBodyTestClients(t *testing.T, replicas int) []*Client {
 		if err := admin.DB.DB.Exec("DROP SCHEMA " + schema + " CASCADE").Error; err != nil {
 			t.Errorf("failed to drop schema: %v", err)
 		}
+		admin.DB.Close()
 		_ = admin.DB.SQLDB.Close()
 	})
 
@@ -48,7 +50,10 @@ func newPostgresAuditBodyTestClients(t *testing.T, replicas int) []*Client {
 		if err != nil {
 			t.Fatalf("failed to open scoped PostgreSQL connection: %v", err)
 		}
-		t.Cleanup(func() { _ = scoped.DB.SQLDB.Close() })
+		t.Cleanup(func() {
+			scoped.DB.Close()
+			_ = scoped.DB.SQLDB.Close()
+		})
 		database, err := gatewaydb.New(scoped.DB.DB, scoped.DB.SQLDB, true)
 		if err != nil {
 			t.Fatalf("failed to create gateway database: %v", err)
