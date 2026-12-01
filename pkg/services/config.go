@@ -32,6 +32,7 @@ import (
 	"github.com/obot-platform/obot/pkg/api/server"
 	"github.com/obot-platform/obot/pkg/api/server/audit"
 	"github.com/obot-platform/obot/pkg/api/server/ratelimiter"
+	"github.com/obot-platform/obot/pkg/billing"
 	"github.com/obot-platform/obot/pkg/bootstrap"
 	"github.com/obot-platform/obot/pkg/encryption"
 	"github.com/obot-platform/obot/pkg/gateway/client"
@@ -102,6 +103,8 @@ type (
 type Config struct {
 	GitMaxRepoSizeMB                               int      `usage:"Maximum git repository size in MB" default:"100" name:"git-max-repo-size-mb"`
 	ModelProxyURL                                  string   `usage:"MCP Tester model proxy base URL; empty disables the model proxy" default:"https://model-service.obot.ai"`
+	BillingURL                                     string   `usage:"Obot Cloud billing service URL" default:"https://billing.obot.ai" hidden:"true"`
+	BillingKey                                     string   `usage:"This environment's Obot Cloud billing key; billing is off unless it's set" hidden:"true"`
 	HTTPListenPort                                 int      `usage:"HTTP port to listen on" default:"8080" name:"http-listen-port"`
 	AllowedOrigin                                  string   `usage:"Allowed origin for CORS"`
 	ProviderRegistries                             []string `usage:"Local filesystem paths to provider registries (directories) to load providers from"`
@@ -127,7 +130,7 @@ type Config struct {
 
 	DefaultMCPCatalogPath       string `usage:"The path to the default MCP catalog (accessible to all users)" default:""`
 	DefaultSystemMCPCatalogPath string `usage:"The path to the default System MCP catalog" default:""`
-	MDMAssetSource              string `usage:"The source for MDM assets (a local directory, a tar archive path, or an HTTP(S) tarball URL)" default:"https://github.com/obot-platform/obot-sentry/releases/download/v0.1.9/mdm-assets.tar.gz" env:"OBOT_SERVER_MDM_ASSET_SOURCE"`
+	MDMAssetSource              string `usage:"The source for MDM assets (a local directory, a tar archive path, or an HTTP(S) tarball URL)" default:"https://github.com/obot-platform/obot-sentry/releases/download/v0.1.11/mdm-assets.tar.gz" env:"OBOT_SERVER_MDM_ASSET_SOURCE"`
 	DefaultSkillRepoURL         string `usage:"The default skill repository URL (must be HTTPS GitHub URL)" default:"https://github.com/obot-platform/skills" env:"OBOT_DEFAULT_SKILL_REPO_URL"`
 	DefaultSkillRepoRef         string `usage:"The ref (branch/tag) for the default skill repository" default:"" env:"OBOT_DEFAULT_SKILL_REPO_REF"`
 	DisableUpdateCheck          bool   `usage:"Disable Obot server update checks"`
@@ -135,6 +138,7 @@ type Config struct {
 	EgressAuditLogRetentionDays int    `usage:"Days to retain egress audit logs (0 disables cleanup)." default:"90"`
 	LLMAuditLogRetentionDays    int    `usage:"Number of days to retain LLM audit logs (0 to disable cleanup)." default:"90"`
 	DisableLLMAuditLog          bool   `usage:"Disable LLM gateway audit logging" default:"false"`
+	DisableMCPAuditLog          bool   `usage:"Disable MCP audit logging (MCP gateway traffic and local-agent tool calls reported by managed devices)" default:"false"`
 	LLMGatewayDataDir           string `usage:"Directory for LLM gateway model pricing and capability files (default: $XDG_DATA_HOME/obot/llm-gateway)" name:"llm-gateway-data-dir" env:"OBOT_SERVER_LLM_GATEWAY_DATA_DIR"`
 	LLMGatewayLogLevel          string `usage:"Log level for the embedded LLM gateway (debug, info, warn, error)" name:"llm-gateway-log-level" default:"warn" env:"OBOT_SERVER_LLM_GATEWAY_LOG_LEVEL"`
 	LLMGatewayModelDataURL      string `usage:"Where the LLM gateway refreshes model prices and capabilities from, every 6 hours. Set to off to use only the prices bundled with Obot" name:"llm-gateway-model-data-url" default:"https://upgrade-server.obot.ai/v1/model-data" env:"OBOT_SERVER_LLM_GATEWAY_MODEL_DATA_URL"`
@@ -208,6 +212,8 @@ type Services struct {
 	MDMAssetSource              string
 	DefaultSkillRepoURL         string
 	DefaultSkillRepoRef         string
+	// EgressAuditLogRetentionDays is how long egress audit logs are kept. 0 keeps them forever.
+	EgressAuditLogRetentionDays int
 
 	// Used for indexed lookups of access control rules.
 	AccessControlRuleHelper *accesscontrolrule.Helper
@@ -268,9 +274,13 @@ type Services struct {
 	SingleUserIdleServerShutdownInterval time.Duration
 	MultiUserIdleServerShutdownInterval  time.Duration
 
-	// License provider
 	LicenseProvider *license.Provider
-	VersionChecker  *upgrade.VersionChecker
+	// BillingProvider is the environment's subscription, or nil when the environment isn't billed.
+	BillingProvider *billing.Provider
+	// EntitlementProvider provides what the environment may do: BillingProvider when it's billed, otherwise
+	// LicenseProvider.
+	EntitlementProvider client.EntitlementProvider
+	VersionChecker      *upgrade.VersionChecker
 
 	ModelProxyConfiguredURL string
 	ModelProxyURL           *url.URL
@@ -541,18 +551,11 @@ func New(ctx context.Context, config Config) (*Services, error) {
 	if config.Hostname == "" {
 		config.Hostname = fmt.Sprintf("http://localhost:%d", config.HTTPListenPort)
 	}
+	config.Hostname = withURLScheme(config.Hostname)
 	if config.UIHostname == "" {
 		config.UIHostname = config.Hostname
 	}
-
-	if strings.HasPrefix(config.Hostname, "localhost") || strings.HasPrefix(config.Hostname, "127.0.0.1") {
-		config.Hostname = "http://" + config.Hostname
-	} else if !strings.HasPrefix(config.Hostname, "http") {
-		config.Hostname = "https://" + config.Hostname
-	}
-	if !strings.HasPrefix(config.UIHostname, "http") {
-		config.UIHostname = "https://" + config.UIHostname
-	}
+	config.UIHostname = withURLScheme(config.UIHostname)
 
 	var electionConfig *leader.ElectionConfig
 	if config.ElectionFile != "" {
@@ -596,6 +599,9 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		config.DeviceScanRetentionDays,
 		!config.DisableLLMAuditLog,
 	)
+	if config.DisableMCPAuditLog {
+		gatewayClient.DisableMCPAuditLog()
+	}
 	go scimsetup.RunGroupSubjectCleanups(ctx, gatewayClient, storageClient)
 
 	if err := migrateGPTScriptCredentials(ctx, gatewayClient, gatewayDB, config.DSN); err != nil {
@@ -948,6 +954,19 @@ func New(ctx context.Context, config Config) (*Services, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create license provider: %w", err)
 	}
+	// The environment is billed when a billing key is set. Its subscription then provides the entitlements in place
+	// of the license, it can be restricted, and storage admits writes that use compute within its limits. A license
+	// doesn't limit compute.
+	var (
+		billingProvider     *billing.Provider
+		entitlementProvider client.EntitlementProvider = licenseProvider
+		restriction         authn.Restriction
+	)
+	if config.BillingKey != "" {
+		billingProvider = billing.NewProvider(billing.NewClient(config.BillingURL, config.BillingKey), r.Backend(), storageClient)
+		entitlementProvider, restriction = billingProvider, billingProvider
+		storageServices.Admission.Set(mcp.NewComputeAdmitter(storageClient, billingProvider, gatewayClient.WithComputeLock))
+	}
 
 	providerDispatcher := dispatcher.New(mcpSessionManager, storageClient, gatewayClient, licenseProvider, config.Hostname, system.LocalServerURL(config.HTTPListenPort), postgresDSN)
 
@@ -1027,11 +1046,11 @@ func New(ctx context.Context, config Config) (*Services, error) {
 	authenticators := gserver.NewGatewayTokenReviewer(gatewayClient, providerDispatcher)
 	var localAuthProvider *localauth.Provider
 	if config.EnableAuthentication {
-		proxyManager = proxy.NewProxyManager(providerDispatcher)
+		proxyManager = proxy.NewProxyManager(providerDispatcher, config.Hostname, config.UIHostname)
 
 		// The local auth provider runs in-process, rather than as a daemon launched from the
 		// provider registry, so that it can use Obot's own database for users and sessions.
-		localAuthProvider, err = localauth.New(gatewayClient, config.Hostname)
+		localAuthProvider, err = localauth.New(gatewayClient, config.Hostname, config.UIHostname)
 		if err != nil {
 			return nil, err
 		}
@@ -1068,7 +1087,7 @@ func New(ctx context.Context, config Config) (*Services, error) {
 			authenticators = union.New(authenticators, oidcjwt.NewAuthenticator(oidcJWTCfg, oidcVerifier))
 		}
 		// Add gateway user info
-		authenticators = client.NewUserDecorator(authenticators, gatewayClient, licenseProvider)
+		authenticators = client.NewUserDecorator(authenticators, gatewayClient, entitlementProvider)
 		if oidcJWTCfg.Enabled() {
 			authenticators = oidcjwt.NewRoleUplift(authenticators, oidcJWTCfg)
 		}
@@ -1095,10 +1114,10 @@ func New(ctx context.Context, config Config) (*Services, error) {
 
 		// Clean up "nobody" user from previous "Authentication Disabled" runs.
 		// This reduces the chance that someone could authenticate as "nobody" and get admin access once authentication
-		// is enabled.
+		// is enabled. The user is found through its identity, which authn.NoAuth created with the provider user ID
+		// "nobody" and no auth provider (the empty name and namespace here), never by username, so a real user who
+		// renamed themself to "nobody" is not deleted.
 		if id, err := gatewayClient.RemoveIdentityAndUser(ctx, &types.Identity{
-			ProviderUsername:     "nobody",
-			ProviderUserID:       "nobody",
 			HashedProviderUserID: hash.String("nobody"),
 		}); err != nil {
 			return nil, fmt.Errorf(`failed to remove "nobody" user and identity from database: %w`, err)
@@ -1118,7 +1137,7 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		// "Authentication Disabled" flow
 
 		// Add gateway user info if token auth worked
-		authenticators = client.NewUserDecorator(authenticators, gatewayClient, licenseProvider)
+		authenticators = client.NewUserDecorator(authenticators, gatewayClient, entitlementProvider)
 
 		// Tunnel authenticator
 		authenticators = union.New(authenticators, tunnel.NewTunnelAuthenticator(storageClient))
@@ -1145,9 +1164,10 @@ func New(ctx context.Context, config Config) (*Services, error) {
 	// just-in-time user creation applies there. Off SCIM routes, it declines.
 	authenticators = union.NewFailOnError(scim.NewAuthenticator(gatewayClient), authenticators)
 
-	// Deny disabled and deleted users whichever credential they present. This wraps the complete chain so that it
-	// runs once per request, after authentication and before authorization.
-	authenticators = authn.NewAdmissionCheck(authenticators)
+	// Deny disabled and deleted users whichever credential they present, and while the environment is restricted,
+	// users who aren't admins or owners. This wraps the complete chain so that it runs once per request, after
+	// authentication and before authorization.
+	authenticators = authn.NewAdmissionCheck(authenticators, restriction)
 
 	auditLogger, err := audit.New(ctx, audit.Options(config.AuditConfig))
 	if err != nil {
@@ -1213,8 +1233,9 @@ func New(ctx context.Context, config Config) (*Services, error) {
 			auditLogger,
 			rateLimiter,
 			config.Hostname,
+			config.UIHostname,
 			oauthServerConfig.ScopesSupported,
-			licenseProvider,
+			entitlementProvider,
 		),
 		GatewayClient:                gatewayClient,
 		ProxyManager:                 proxyManager,
@@ -1234,6 +1255,7 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		DevUIPort:                    devPort,
 		DevMode:                      config.DevMode,
 		UserUIPort:                   config.UserUIPort,
+		EgressAuditLogRetentionDays:  config.EgressAuditLogRetentionDays,
 		ProviderRegistryPaths:        config.ProviderRegistries,
 		GatewayServer:                gatewayServer,
 		AuthEnabled:                  config.EnableAuthentication,
@@ -1253,7 +1275,7 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		MCPOAuthCompletionURL:          config.MCPOAuthCompletionURL,
 		ForceDynamicClient:             config.ForceDynamicClient,
 		ProductTelemetryConsent:        telemetryConsent,
-		ProductTelemetryPublisher:      producttelemetry.NewPublisher(ctx, telemetryConsent, gatewayClient, storageClient, licenseProvider, config.MCPRuntimeBackend),
+		ProductTelemetryPublisher:      producttelemetry.NewPublisher(ctx, telemetryConsent, gatewayClient, storageClient, entitlementProvider, config.MCPRuntimeBackend),
 		AccessControlRuleHelper:        acrHelper,
 		ModelAccessPolicyHelper:        mapHelper,
 
@@ -1286,6 +1308,8 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		MCPNetworkPolicyProviderChartPath:    config.MCPNetworkPolicyProviderChartPath,
 		MCPNetworkPolicyProviderValues:       config.MCPNetworkPolicyProviderValues,
 		LicenseProvider:                      licenseProvider,
+		BillingProvider:                      billingProvider,
+		EntitlementProvider:                  entitlementProvider,
 		VersionChecker:                       versionChecker,
 	}
 
@@ -1569,5 +1593,18 @@ func migrateMessagePolicies(ctx context.Context, storageClient kclient.Client, g
 			return
 		case <-time.After(10 * time.Second):
 		}
+	}
+}
+
+// withURLScheme returns hostname as a URL: unchanged if it has an http:// or https:// scheme, with http for localhost, and
+// with https otherwise.
+func withURLScheme(hostname string) string {
+	switch {
+	case strings.HasPrefix(hostname, "http://"), strings.HasPrefix(hostname, "https://"):
+		return hostname
+	case strings.HasPrefix(hostname, "localhost"), strings.HasPrefix(hostname, "127.0.0.1"):
+		return "http://" + hostname
+	default:
+		return "https://" + hostname
 	}
 }

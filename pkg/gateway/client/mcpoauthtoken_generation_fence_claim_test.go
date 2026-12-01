@@ -137,6 +137,22 @@ func TestReplaceMCPOAuthTokenWithCatalogCredentialGenerationFence(t *testing.T) 
 		requireStaleFencedWriteRejected(t, c)
 	})
 
+	t.Run("deleted MCP rejects a grant captured before deletion", func(t *testing.T) {
+		c := newFenceTestClient(t, true)
+		seedFenceTestCredential(t, c, fenceTestEntry, fenceTestSecrets("client-1", "secret-1", "generation-1"))
+		if err := c.storageClient.Delete(t.Context(), &v1.MCPServerInstance{Namespace: system.DefaultNamespace, Name: fenceTestMCPID}); err != nil {
+			t.Fatalf("delete MCP instance: %v", err)
+		}
+		requireStaleFencedWriteRejected(t, c)
+	})
+
+	t.Run("missing storage client rejects rather than skipping the fence", func(t *testing.T) {
+		c := newFenceTestClient(t, true)
+		seedFenceTestCredential(t, c, fenceTestEntry, fenceTestSecrets("client-1", "secret-1", "generation-1"))
+		c.storageClient = nil
+		requireStaleFencedWriteRejected(t, c)
+	})
+
 	t.Run("catalog URL change rejects a grant captured for the old URL", func(t *testing.T) {
 		c := newFenceTestClient(t, true)
 		seedFenceTestCredential(t, c, fenceTestEntry, fenceTestSecrets("client-1", "secret-1", "generation-1"))

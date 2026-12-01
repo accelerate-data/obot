@@ -24,7 +24,6 @@ import (
 	"github.com/obot-platform/obot/pkg/auth"
 	gateway "github.com/obot-platform/obot/pkg/gateway/client"
 	"github.com/obot-platform/obot/pkg/gateway/server/dispatcher"
-	"github.com/obot-platform/obot/pkg/license"
 	"github.com/obot-platform/obot/pkg/llmengine"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
@@ -48,10 +47,10 @@ var (
 )
 
 type Handler struct {
-	gatewayClient   *gateway.Client
-	dispatcher      *dispatcher.Dispatcher
-	licenseProvider *license.Provider
-	registryPaths   []string
+	gatewayClient       *gateway.Client
+	dispatcher          *dispatcher.Dispatcher
+	entitlementProvider gateway.EntitlementProvider
+	registryPaths       []string
 }
 
 type providerFromFile[T types.ModelProviderManifest | types.AuthProviderManifest] struct {
@@ -66,12 +65,12 @@ type upstreamProviderLister interface {
 	UnavailableModels(ctx context.Context, ids []string) (map[string]bool, error)
 }
 
-func New(gatewayClient *gateway.Client, dispatcher *dispatcher.Dispatcher, licenseProvider *license.Provider, registryPaths []string) *Handler {
+func New(gatewayClient *gateway.Client, dispatcher *dispatcher.Dispatcher, entitlementProvider gateway.EntitlementProvider, registryPaths []string) *Handler {
 	return &Handler{
-		gatewayClient:   gatewayClient,
-		dispatcher:      dispatcher,
-		licenseProvider: licenseProvider,
-		registryPaths:   registryPaths,
+		gatewayClient:       gatewayClient,
+		dispatcher:          dispatcher,
+		entitlementProvider: entitlementProvider,
+		registryPaths:       registryPaths,
 	}
 }
 
@@ -270,10 +269,10 @@ func (h *Handler) PollRegistries(ctx context.Context, c kclient.Client) {
 
 func (h *Handler) SetAuthProviderConfiguredStatus(req router.Request, _ router.Response) error {
 	authProvider := req.Object.(*v1.AuthProvider)
-	return SetAuthProviderConfiguredStatus(req.Ctx, h.gatewayClient, h.licenseProvider, authProvider)
+	return SetAuthProviderConfiguredStatus(req.Ctx, h.gatewayClient, h.entitlementProvider, authProvider)
 }
 
-func SetAuthProviderConfiguredStatus(ctx context.Context, gatewayClient *gateway.Client, licenseProvider *license.Provider, authProvider *v1.AuthProvider) error {
+func SetAuthProviderConfiguredStatus(ctx context.Context, gatewayClient *gateway.Client, entitlementProvider gateway.EntitlementProvider, authProvider *v1.AuthProvider) error {
 	var (
 		configured          = true
 		missingConfigParams []string
@@ -296,7 +295,7 @@ func SetAuthProviderConfiguredStatus(ctx context.Context, gatewayClient *gateway
 			return err
 		}
 
-		providerStatus, err := providers.AuthProviderStatus(ctx, *authProvider, cred.Secrets, conn, licenseProvider)
+		providerStatus, err := providers.AuthProviderStatus(ctx, *authProvider, cred.Secrets, conn, entitlementProvider)
 		if err != nil {
 			return err
 		}
@@ -460,13 +459,19 @@ func BackPopulateModels(ctx context.Context, client kclient.Client, dispatcher *
 	}
 
 	// Include both resource types even when filtering leaves no desired models.
-	if err = apply.New(client).WithPruneTypes(&v1.Model{}, &v1.ModelInfo{}).Apply(ctx, modelProvider, models...); err != nil {
+	if err := apply.New(client).WithPruneTypes(&v1.Model{}, &v1.ModelInfo{}).Apply(ctx, modelProvider, models...); err != nil {
 		return fmt.Errorf("failed to create models for model provider %q: %w", modelProvider.Name, err)
+	}
+	if modelProvider.Name == system.LLMGatewayModelProvider {
+		// Only published destinations may be referenced by defaults and Profiles.
+		if err := llmengine.MigrateLegacyModels(ctx, client, modelProvider); err != nil {
+			return fmt.Errorf("failed to migrate legacy model references: %w", err)
+		}
 	}
 	slog.Info("Back-populated models for model provider", "provider", modelProvider.Name, "models", len(models))
 
 	if modelProvider.Name == system.LLMGatewayModelProvider {
-		// Legacy migration and cleanup stay disabled until upgrades from v0.27 are supported.
+		// Stored legacy defaults migrate before unset defaults are filled.
 		if err := llmengine.FillDefaultModelAliases(ctx, client); err != nil {
 			slog.Warn("failed to set default model aliases", "error", err)
 		}

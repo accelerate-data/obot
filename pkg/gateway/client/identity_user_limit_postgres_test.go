@@ -40,6 +40,7 @@ func TestEnsureIdentityWithRoleEnforcesUserLimitAcrossPostgresClients(t *testing
 
 	schema := "obot_user_limit_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	if err := adminServices.DB.DB.Exec("CREATE SCHEMA " + schema).Error; err != nil {
+		adminServices.DB.Close()
 		_ = adminServices.DB.SQLDB.Close()
 		t.Fatalf("creating isolated PostgreSQL schema: %v", err)
 	}
@@ -47,6 +48,7 @@ func TestEnsureIdentityWithRoleEnforcesUserLimitAcrossPostgresClients(t *testing
 		if err := adminServices.DB.DB.Exec("DROP SCHEMA " + schema + " CASCADE").Error; err != nil {
 			t.Errorf("dropping isolated PostgreSQL schema: %v", err)
 		}
+		adminServices.DB.Close()
 		if err := adminServices.DB.SQLDB.Close(); err != nil {
 			t.Errorf("closing PostgreSQL admin connection: %v", err)
 		}
@@ -170,6 +172,7 @@ func newPostgresUserLimitTestDB(t *testing.T, dsn string) *gatewaydb.DB {
 		t.Fatalf("opening scoped PostgreSQL connection: %v", err)
 	}
 	t.Cleanup(func() {
+		services.DB.Close()
 		if err := services.DB.SQLDB.Close(); err != nil {
 			t.Errorf("closing scoped PostgreSQL connection: %v", err)
 		}

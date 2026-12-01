@@ -11,6 +11,7 @@ RUN if [ "${BASE_IMAGE}" = "cgr.dev/chainguard/wolfi-base" ]; then \
 
 FROM base AS bin
 ARG OBOT_VERSION
+ARG GOTOOLCHAIN=auto
 WORKDIR /app
 COPY . .
 # With MODEL_DATA_URL set, as CI sets it for the main and release images, the LLM gateway's

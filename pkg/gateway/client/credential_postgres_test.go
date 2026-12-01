@@ -191,6 +191,7 @@ func newCredentialLockPostgresTest(t *testing.T) (string, *gorm.DB) {
 
 	schema := "obot_credential_lock_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	if err := adminServices.DB.DB.Exec("CREATE SCHEMA " + schema).Error; err != nil {
+		adminServices.DB.Close()
 		_ = adminServices.DB.SQLDB.Close()
 		t.Fatalf("creating isolated PostgreSQL schema: %v", err)
 	}
@@ -198,6 +199,7 @@ func newCredentialLockPostgresTest(t *testing.T) (string, *gorm.DB) {
 		if err := adminServices.DB.DB.Exec("DROP SCHEMA " + schema + " CASCADE").Error; err != nil {
 			t.Errorf("dropping isolated PostgreSQL schema: %v", err)
 		}
+		adminServices.DB.Close()
 		if err := adminServices.DB.SQLDB.Close(); err != nil {
 			t.Errorf("closing PostgreSQL admin connection: %v", err)
 		}

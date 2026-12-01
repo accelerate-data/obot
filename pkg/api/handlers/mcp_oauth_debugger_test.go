@@ -65,7 +65,7 @@ func TestExchangeAndPersistOAuthDebuggerTokenForDirectDynamicAndCIMD(t *testing.
 					AuthURL: config.Endpoint.AuthURL, TokenURL: config.Endpoint.TokenURL,
 				}
 			} else {
-				if err := gatewayClient.CreateMCPOAuthPendingStateWithTunnel(t.Context(), "user-1", mcpID, mcpURL, "", OAuthDebuggerPendingStateMarker, "", "new-state", "verifier-1", "", &config); err != nil {
+				if err := gatewayClient.CreateMCPOAuthPendingStateWithTunnel(t.Context(), "user-1", "user-1", mcpID, mcpURL, "", OAuthDebuggerPendingStateMarker, "", "new-state", "verifier-1", "", &config); err != nil {
 					t.Fatalf("create debugger pending state: %v", err)
 				}
 				var err error

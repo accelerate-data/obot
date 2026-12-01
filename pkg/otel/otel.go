@@ -12,7 +12,6 @@ import (
 	"go.opentelemetry.io/contrib/exporters/autoexport"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/log/global"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/log"
 	"go.opentelemetry.io/otel/sdk/metric"
@@ -83,7 +82,7 @@ func New(ctx context.Context) (o *Otel, err error) {
 		return
 	}
 	o.shutdown = append(o.shutdown, loggerProvider.Shutdown)
-	global.SetLoggerProvider(loggerProvider)
+	otel.SetLoggerProvider(loggerProvider)
 
 	// Bridge logrus into the provider. Every obot log goes through
 	// logrus.StandardLogger() (see logger/log.go), but a LoggerProvider on its

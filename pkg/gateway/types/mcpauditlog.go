@@ -21,8 +21,10 @@ const (
 
 // MCPAuditLog represents an audit log entry for MCP API calls
 type MCPAuditLog struct {
-	ID         uint                      `json:"id" gorm:"primaryKey"`
-	CreatedAt  time.Time                 `json:"createdAt" gorm:"index;index:idx_mcp_audit_api_key_created,priority:2;index:idx_mcp_audit_tool_calls_daily,priority:3"`
+	ID        uint      `json:"id" gorm:"primaryKey"`
+	CreatedAt time.Time `json:"createdAt" gorm:"index;index:idx_mcp_audit_api_key_created,priority:2;index:idx_mcp_audit_tool_calls_daily,priority:3"`
+	// UpdatedAt tracks server writes for incremental exports; CreatedAt remains the event timestamp.
+	UpdatedAt  time.Time                 `json:"-" gorm:"index"`
 	SourceType types2.AuditLogSourceType `json:"sourceType" gorm:"index;default:mcp;index:idx_mcp_audit_tool_calls_daily,priority:1"`
 	UserID     string                    `json:"userID" gorm:"index"`
 	APIKeyID   *uint                     `json:"apiKeyID,omitempty" gorm:"index:idx_mcp_audit_api_key_created,priority:1"`
@@ -37,6 +39,38 @@ type MCPAuditLog struct {
 	MCPFields                *MCPAuditLogFields                `json:"mcpFields,omitempty" gorm:"embedded"`
 	LocalAgentToolCallFields *LocalAgentToolCallAuditLogFields `json:"localAgentToolCallFields,omitempty" gorm:"embedded"`
 	Encrypted                bool                              `json:"encrypted"`
+
+	// UnavailablePayloads names the payload bodies that are stored but could not be read back, such
+	// as "response.body" or "rawEvent". It is populated when audit logs are read and never persisted.
+	UnavailablePayloads []string `json:"unavailablePayloads,omitempty" gorm:"-"`
+	// PendingBodies are the shared list-response bodies this entry's fields reference. They are
+	// carried from encoding to persistence so both are written in one transaction.
+	PendingBodies []PendingMCPAuditLogBody `json:"-" gorm:"-"`
+}
+
+// MCPAuditLogBody stores one distinct list-method result that audit rows reference by Hash instead
+// of each holding their own copy.
+type MCPAuditLogBody struct {
+	// Hash is the keyed hash of the plaintext result bytes and of whether the writer encrypts.
+	Hash []byte `json:"-" gorm:"primaryKey"`
+	// Body is the result in the audit body field format: compressed when that makes it smaller,
+	// then encrypted when encryption is configured.
+	Body      []byte    `json:"-"`
+	CreatedAt time.Time `json:"createdAt"`
+	// LastReferencedAt is refreshed, at most daily, whenever an audit row referencing this body is
+	// written. Retention deletes bodies that no surviving row can still reference.
+	LastReferencedAt time.Time `json:"lastReferencedAt" gorm:"index"`
+}
+
+// PendingMCPAuditLogBody is a shared body that must exist by the time the audit row referencing it
+// is committed.
+type PendingMCPAuditLogBody struct {
+	Hash []byte
+	// Plain is the plaintext result. It is kept only when Encoded was skipped because the body is
+	// believed to be stored already, so it can still be encoded if that turns out to be wrong.
+	Plain []byte
+	// Encoded is the result in the audit body field format, ready to store.
+	Encoded []byte
 }
 
 type MCPAuditLogFields struct {
@@ -64,6 +98,10 @@ type MCPAuditLogFields struct {
 	// ProxyExchangeID is an internal identifier shared by the request and response
 	// audit entries emitted for one proxied HTTP exchange. It is not MCP protocol data.
 	ProxyExchangeID string `json:"-" gorm:"column:proxy_exchange_id;index"`
+	// ResponseMethod is the MCP method of the request a response-only entry answers, when the
+	// capture path knows it. Such entries carry the call type "response", so this is the only way
+	// persistence can tell a list response apart. It is not persisted.
+	ResponseMethod string `json:"-" gorm:"-"`
 
 	// Additional metadata
 	RequestID       string          `json:"requestID,omitempty" gorm:"index"`
@@ -73,55 +111,58 @@ type MCPAuditLogFields struct {
 }
 
 type LocalAgentToolCallAuditLogFields struct {
+	// Only index a column that queries filter or sort on with an operator an index can serve. The
+	// free-text audit log search matches most of these columns by substring, which no B-tree index
+	// helps, and every index is maintained on each audit log write.
 	OccurredAt time.Time  `json:"occurredAt" gorm:"index"`
-	StartedAt  *time.Time `json:"startedAt,omitempty" gorm:"index"`
+	StartedAt  *time.Time `json:"startedAt,omitempty"`
 
 	// ActorType and ActorID are stamped from authenticated request context. They are never copied
 	// from the client-reported event.
-	ActorType types2.AuditLogActorType `json:"actorType" gorm:"index"`
-	ActorID   string                   `json:"actorID,omitempty" gorm:"index"`
+	ActorType types2.AuditLogActorType `json:"actorType"`
+	ActorID   string                   `json:"actorID,omitempty"`
 
 	ActionName string `json:"actionName" gorm:"index"`
 	ActionKind string `json:"actionKind,omitempty" gorm:"index"`
 
-	TargetType       types2.AuditLogTargetType `json:"targetType" gorm:"index"`
-	TargetName       string                    `json:"targetName" gorm:"index"`
-	TargetParentType types2.AuditLogTargetType `json:"targetParentType,omitempty" gorm:"index"`
+	TargetType       types2.AuditLogTargetType `json:"targetType"`
+	TargetName       string                    `json:"targetName"`
+	TargetParentType types2.AuditLogTargetType `json:"targetParentType,omitempty"`
 	TargetParentName string                    `json:"targetParentName,omitempty" gorm:"index"`
 
 	OutcomeStatus types2.AuditLogOutcomeStatus `json:"outcomeStatus" gorm:"index"`
-	OutcomeReason string                       `json:"outcomeReason,omitempty" gorm:"index"`
+	OutcomeReason string                       `json:"outcomeReason,omitempty"`
 	OutcomeError  string                       `json:"outcomeError,omitempty" gorm:"column:local_agent_error"`
 	DurationMs    int64                        `json:"durationMs,omitempty" gorm:"index"`
 
 	// IdempotencyKey deduplicates repeated submissions of the same completed audit entry.
 	IdempotencyKey string `json:"idempotencyKey" gorm:"uniqueIndex"`
 	// ToolUseID is the tool-use identifier from the agent runtime, when available.
-	ToolUseID string `json:"toolUseID,omitempty" gorm:"index"`
+	ToolUseID string `json:"toolUseID,omitempty"`
 	SessionID string `json:"sessionID,omitempty" gorm:"index"`
 	// TurnID identifies the conversation turn that produced this tool call.
-	TurnID string `json:"turnID,omitempty" gorm:"index"`
+	TurnID string `json:"turnID,omitempty"`
 
 	AgentProvider  types2.LocalAgentProvider `json:"agentProvider" gorm:"index"`
-	AgentVersion   string                    `json:"agentVersion,omitempty" gorm:"index"`
+	AgentVersion   string                    `json:"agentVersion,omitempty"`
 	CLIName        string                    `json:"cliName,omitempty"`
-	CLIVersion     string                    `json:"cliVersion" gorm:"index"`
-	Model          string                    `json:"model,omitempty" gorm:"index"`
-	ModelID        string                    `json:"modelID,omitempty" gorm:"index"`
-	PermissionMode string                    `json:"permissionMode,omitempty" gorm:"index"`
+	CLIVersion     string                    `json:"cliVersion"`
+	Model          string                    `json:"model,omitempty"`
+	ModelID        string                    `json:"modelID,omitempty"`
+	PermissionMode string                    `json:"permissionMode,omitempty"`
 
 	DeviceID           string `json:"deviceID,omitempty" gorm:"index"`
-	DeviceDeploymentID uint   `json:"deviceDeploymentID,omitempty" gorm:"index"`
+	DeviceDeploymentID uint   `json:"deviceDeploymentID,omitempty"`
 	Hostname           string `json:"hostname,omitempty"`
-	OS                 string `json:"os,omitempty" gorm:"index"`
-	Architecture       string `json:"architecture,omitempty" gorm:"index"`
+	OS                 string `json:"os,omitempty"`
+	Architecture       string `json:"architecture,omitempty"`
 	LocalUsername      string `json:"localUsername,omitempty"`
 
 	CWD               string                      `json:"cwd,omitempty"`
 	GitRoot           string                      `json:"gitRoot,omitempty"`
 	GitRemotes        datatypes.JSONSlice[string] `json:"gitRemotes,omitempty"`
 	GitBranch         string                      `json:"gitBranch,omitempty"`
-	GitCommit         string                      `json:"gitCommit,omitempty" gorm:"index"`
+	GitCommit         string                      `json:"gitCommit,omitempty"`
 	ReportedUserEmail string                      `json:"reportedUserEmail,omitempty"`
 
 	// TranscriptPath is the local path to the agent transcript, if the client reported one.
@@ -129,7 +170,12 @@ type LocalAgentToolCallAuditLogFields struct {
 
 	RequestBody  json.RawMessage `json:"requestBody,omitempty" gorm:"column:local_agent_request_body"`
 	ResponseBody json.RawMessage `json:"responseBody,omitempty" gorm:"column:local_agent_response_body"`
-	// RawEvent preserves the original hook payload for debugging and future parsers.
+	// RawEvent is the hook payload as the client submitted it, kept for debugging
+	// and future parsers. It is not always the complete original payload: a client
+	// may replace values already carried in RequestBody and ResponseBody with a
+	// marker (Obot Sentry uses {"obot_sentry_omitted": "details.request.body"} and
+	// {"obot_sentry_omitted": "details.response.body"}) so they are stored once.
+	// auditlog.Present puts those values back, so readers and exports see the full payload.
 	RawEvent json.RawMessage `json:"rawEvent,omitempty" gorm:"column:local_agent_raw_event"`
 }
 

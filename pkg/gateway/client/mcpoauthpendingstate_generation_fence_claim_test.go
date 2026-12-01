@@ -8,6 +8,7 @@ package client
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/obot-platform/obot/pkg/gateway/types"
@@ -31,7 +32,7 @@ func TestCreateMCPOAuthPendingStateRejectsIncompleteStaticCredential(t *testing.
 			c := newFenceTestClient(t, true)
 			seedFenceTestCredential(t, c, fenceTestEntry, tc.secrets)
 
-			err := c.CreateMCPOAuthPendingStateWithTunnel(t.Context(), fenceTestUser, fenceTestMCPID, fenceTestURL, "", "request-1", fenceTestEntry, "state-1", "verifier-1", "", &oauth2.Config{ClientID: "client-1", ClientSecret: "secret-1"})
+			err := c.CreateMCPOAuthPendingStateWithTunnel(t.Context(), fenceTestUser, fenceTestUser, fenceTestMCPID, fenceTestURL, "", "request-1", fenceTestEntry, "state-1", "verifier-1", "", &oauth2.Config{ClientID: "client-1", ClientSecret: "secret-1"})
 			if !errors.Is(err, ErrMCPOAuthCatalogCredentialChanged) {
 				t.Fatalf("create pending state error = %v, want catalog credential changed", err)
 			}
@@ -42,10 +43,24 @@ func TestCreateMCPOAuthPendingStateRejectsIncompleteStaticCredential(t *testing.
 	}
 }
 
+func TestCreateMCPOAuthPendingStateFailsClosedWithoutStorage(t *testing.T) {
+	c := newFenceTestClient(t, true)
+	seedFenceTestCredential(t, c, fenceTestEntry, fenceTestSecrets("client-1", "secret-1", "generation-1"))
+	c.storageClient = nil
+
+	err := c.CreateMCPOAuthPendingStateWithTunnel(t.Context(), fenceTestUser, fenceTestUser, fenceTestMCPID, fenceTestURL, "", "request-1", fenceTestEntry, "state-1", "verifier-1", "", &oauth2.Config{ClientID: "client-1", ClientSecret: "secret-1"})
+	if err == nil || !strings.Contains(err.Error(), "storage client is unavailable") {
+		t.Fatalf("create pending state error = %v, want storage client unavailable; the catalog fence was skipped", err)
+	}
+	if _, err := c.GetMCPOAuthPendingState(t.Context(), "state-1"); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("pending state was stored without a storage client: %v", err)
+	}
+}
+
 func createFenceTestPendingState(t *testing.T, c *Client, catalogEntryName, state string) (*types.MCPOAuthPendingState, *oauth2.Config) {
 	t.Helper()
 	conf := &oauth2.Config{ClientID: "client-1", ClientSecret: "secret-1"}
-	if err := c.CreateMCPOAuthPendingStateWithTunnel(t.Context(), fenceTestUser, fenceTestMCPID, fenceTestURL, "", "request-1", catalogEntryName, state, "verifier", "", conf); err != nil {
+	if err := c.CreateMCPOAuthPendingStateWithTunnel(t.Context(), fenceTestUser, fenceTestUser, fenceTestMCPID, fenceTestURL, "", "request-1", catalogEntryName, state, "verifier", "", conf); err != nil {
 		t.Fatalf("create pending state: %v", err)
 	}
 	pending, err := c.GetMCPOAuthPendingState(t.Context(), state)

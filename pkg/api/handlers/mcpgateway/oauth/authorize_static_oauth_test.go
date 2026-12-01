@@ -30,6 +30,8 @@ import (
 	"golang.org/x/oauth2"
 	"gorm.io/gorm"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/authentication/authenticator"
+	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/server/options/encryptionconfig"
 	"k8s.io/apiserver/pkg/storage/value"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -181,6 +183,21 @@ func TestUnauthenticatedStaticOAuthCallbackDoesNotExposeSiblingRoutes(t *testing
 
 func newUnauthenticatedStaticOAuthCallbackServer(t *testing.T, gateway *gatewayclient.Client) *apiserver.Server {
 	t.Helper()
+	return newStaticOAuthCallbackServer(t, gateway, authn.Anonymous{})
+}
+
+// newOwnerStaticOAuthCallbackServer authenticates every request as the given
+// user, so a callback reaches the pending-state claim instead of stopping at
+// the ownership check that runs before it.
+func newOwnerStaticOAuthCallbackServer(t *testing.T, gateway *gatewayclient.Client, userID string) *apiserver.Server {
+	t.Helper()
+	return newStaticOAuthCallbackServer(t, gateway, authenticator.RequestFunc(func(*http.Request) (*authenticator.Response, bool, error) {
+		return &authenticator.Response{User: &user.DefaultInfo{UID: userID, Name: userID, Groups: []string{types.GroupAuthenticated}}}, true, nil
+	}))
+}
+
+func newStaticOAuthCallbackServer(t *testing.T, gateway *gatewayclient.Client, requestAuthenticator authenticator.Request) *apiserver.Server {
+	t.Helper()
 	storage := clientfake.NewClientBuilder().WithScheme(storagescheme.Scheme).Build()
 	limiter, err := ratelimiter.New(ratelimiter.Options{UnauthenticatedRateLimit: 100, AuthenticatedRateLimit: 100})
 	if err != nil {
@@ -199,11 +216,12 @@ func newUnauthenticatedStaticOAuthCallbackServer(t *testing.T, gateway *gatewayc
 		gateway,
 		storage,
 		"default",
-		authn.NewAuthenticator(authn.Anonymous{}),
+		authn.NewAuthenticator(requestAuthenticator),
 		authz.NewAuthorizer(gateway, storage, storage, false, nil, nil, nil),
 		nil,
 		auditLogger,
 		limiter,
+		"https://obot.example",
 		"https://obot.example",
 		nil,
 		licenseProvider,

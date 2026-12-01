@@ -259,7 +259,7 @@ func TestDynamicCatalogOAuthPendingStateDoesNotRequireStaticCredential(t *testin
 	)
 	client := newCatalogTokenStoreTestClient(t, entryName, mcpID, false)
 
-	err := client.CreateMCPOAuthPendingStateWithTunnel(t.Context(), "user-1", mcpID, mcpURL, "", "", entryName, "state", "verifier", mcpURL, &oauth2.Config{
+	err := client.CreateMCPOAuthPendingStateWithTunnel(t.Context(), "user-1", "user-1", mcpID, mcpURL, "", "", entryName, "state", "verifier", mcpURL, &oauth2.Config{
 		ClientID: "dynamic-client",
 		Endpoint: oauth2.Endpoint{
 			AuthURL:  "https://auth.example/authorize",

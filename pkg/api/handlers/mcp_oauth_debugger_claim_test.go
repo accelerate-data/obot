@@ -75,7 +75,7 @@ func TestClaimAndExchangeOAuthDebuggerTokenIsOneUseAndExpiring(t *testing.T) {
 			ClientID: "dynamic-client",
 			Endpoint: oauth2.Endpoint{AuthURL: provider.URL + "/authorize", TokenURL: provider.URL},
 		}
-		if err := gatewayClient.CreateMCPOAuthPendingStateWithTunnel(t.Context(), "user-1", mcpID, mcpURL, "", OAuthDebuggerPendingStateMarker, "", state, "verifier-1", "", conf); err != nil {
+		if err := gatewayClient.CreateMCPOAuthPendingStateWithTunnel(t.Context(), "user-1", "user-1", mcpID, mcpURL, "", OAuthDebuggerPendingStateMarker, "", state, "verifier-1", "", conf); err != nil {
 			t.Fatalf("create debugger pending state: %v", err)
 		}
 		return gatewayClient, database, &exchanges

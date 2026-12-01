@@ -112,6 +112,7 @@ func (m *MCPHandler) RegisterOAuthDebuggerClient(req api.Context) error {
 	if err := req.GatewayClient.CreateMCPOAuthPendingStateWithTunnel(
 		req.Context(),
 		req.User.GetUID(),
+		req.User.GetUID(),
 		server.Name,
 		serverConfig.URL,
 		serverConfig.TunnelName,

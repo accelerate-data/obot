@@ -29,6 +29,7 @@ func TestClaimMCPOAuthPendingStateExactlyOnceAcrossPostgresClients(t *testing.T)
 	}
 	schema := "obot_oauth_claim_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	if err := adminServices.DB.DB.Exec("CREATE SCHEMA " + schema).Error; err != nil {
+		adminServices.DB.Close()
 		_ = adminServices.DB.SQLDB.Close()
 		t.Fatalf("creating isolated PostgreSQL schema: %v", err)
 	}
@@ -36,6 +37,7 @@ func TestClaimMCPOAuthPendingStateExactlyOnceAcrossPostgresClients(t *testing.T)
 		if err := adminServices.DB.DB.Exec("DROP SCHEMA " + schema + " CASCADE").Error; err != nil {
 			t.Errorf("dropping isolated PostgreSQL schema: %v", err)
 		}
+		adminServices.DB.Close()
 		if err := adminServices.DB.SQLDB.Close(); err != nil {
 			t.Errorf("closing PostgreSQL admin connection: %v", err)
 		}
@@ -61,6 +63,7 @@ func TestClaimMCPOAuthPendingStateExactlyOnceAcrossPostgresClients(t *testing.T)
 	if err := migratingDB.AutoMigrate(); err != nil {
 		t.Fatalf("migrating PostgreSQL gateway tables: %v", err)
 	}
+	migrator.DB.Close()
 	if err := migrator.DB.SQLDB.Close(); err != nil {
 		t.Fatalf("closing PostgreSQL migration connection: %v", err)
 	}

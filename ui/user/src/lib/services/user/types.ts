@@ -197,6 +197,8 @@ export type AuditLogDetails = {
 	rawEvent?: unknown;
 	startedAt?: string;
 	payloadRedacted: boolean;
+	// Payload bodies that are stored but could not be read back, e.g. "response.body".
+	unavailablePayloads?: string[];
 };
 
 export interface AuditLogEvent {
@@ -595,10 +597,8 @@ export interface K8sServerLog {
 // Licensing
 export interface LicenseEntitlementViolation {
 	type: string;
-	namespace: string;
-	name: string;
-	requiredEntitlements: string[];
-	missingEntitlements: string[];
+	namespace?: string;
+	name?: string;
 	message?: string;
 }
 
@@ -984,7 +984,7 @@ export interface ModelProvider {
 		sensitive?: boolean;
 		hidden?: boolean;
 	}[];
-	missingEntitlements?: string[];
+	entitlementsMissing?: boolean;
 	missingConfigurationParameters?: string[];
 	created: string;
 	optionalConfigurationParameters?: {
@@ -1018,10 +1018,7 @@ export interface Model {
 }
 export const ModelAlias = {
 	Llm: 'llm',
-	LlmMini: 'llm-mini',
-	TextEmbedding: 'text-embedding',
-	ImageGeneration: 'image-generation',
-	Vision: 'vision'
+	LlmMini: 'llm-mini'
 } as const;
 export type ModelAlias = (typeof ModelAlias)[keyof typeof ModelAlias];
 export interface DefaultModelAlias {
@@ -1101,6 +1098,7 @@ export interface Profile {
 	unauthorized?: boolean;
 	/** The server refused the session because the account is not active. */
 	accountInactive?: boolean;
+	environmentRestricted?: boolean;
 	username: string;
 	currentAuthProvider?: string;
 	expired?: boolean;
@@ -1171,13 +1169,13 @@ export interface Version {
 	authEnabled?: boolean;
 	enterprise?: boolean;
 	community?: boolean;
-	licenseEntitlements?: string[];
+	cloud?: boolean;
 	userCount?: number;
 	userLimit?: number;
 	deviceCount?: number;
 	deviceLimit?: number;
 	licenseEntitlementViolations?: LicenseEntitlementViolation[];
-	missingLicenseEntitlements?: string[];
+	billingEnabled?: boolean;
 	upgradeAvailable?: boolean;
 	engine?: 'docker' | 'kubernetes' | 'local';
 	mcpNetworkPolicyEnabled?: boolean;

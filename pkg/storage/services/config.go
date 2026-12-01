@@ -19,9 +19,10 @@ type Config struct {
 }
 
 type Services struct {
-	DB    *db.Factory
-	Authn *authn.Authenticator
-	Authz authorizer.Authorizer
+	DB        *db.Factory
+	Authn     *authn.Authenticator
+	Authz     authorizer.Authorizer
+	Admission *Admission
 }
 
 func New(config Config) (_ *Services, err error) {
@@ -51,9 +52,10 @@ func New(config Config) (_ *Services, err error) {
 	parameterizeRecorder()
 
 	services := &Services{
-		DB:    dbClient,
-		Authn: authn.NewAuthenticator(config.StorageToken),
-		Authz: &authz.Authorizer{},
+		DB:        dbClient,
+		Authn:     authn.NewAuthenticator(config.StorageToken),
+		Authz:     &authz.Authorizer{},
+		Admission: new(Admission),
 	}
 
 	return services, nil

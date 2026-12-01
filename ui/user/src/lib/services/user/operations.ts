@@ -1,4 +1,4 @@
-import { BOOTSTRAP_USER_ID } from '$lib/constants';
+import { BOOTSTRAP_AUTH_PROVIDER } from '$lib/constants';
 import { HttpError } from '$lib/errors';
 import { m } from '$lib/i18n';
 import { Group } from '$lib/services/admin/types';
@@ -143,7 +143,7 @@ export async function getMCPServerOrVMCP(
 
 export async function createVMCP(
 	manifest: VMCPManifest,
-	opts?: { fetch?: Fetcher }
+	opts?: { fetch?: Fetcher; dontLogErrors?: boolean }
 ): Promise<VMCP> {
 	return (await doPost('/vmcps', manifest, opts)) as VMCP;
 }
@@ -158,7 +158,7 @@ export async function revealVMCP(
 export async function updateVMCP(
 	id: string,
 	manifest: VMCPManifest,
-	opts?: { fetch?: Fetcher }
+	opts?: { fetch?: Fetcher; dontLogErrors?: boolean }
 ): Promise<VMCP> {
 	return (await doPut(`/vmcps/${id}`, manifest, opts)) as VMCP;
 }
@@ -167,7 +167,10 @@ export async function deleteVMCP(id: string, opts?: { fetch?: Fetcher }): Promis
 	await doDelete(`/vmcps/${id}`, opts);
 }
 
-export async function triggerVMCPUpdate(id: string, opts?: { fetch?: Fetcher }): Promise<void> {
+export async function triggerVMCPUpdate(
+	id: string,
+	opts?: { fetch?: Fetcher; dontLogErrors?: boolean }
+): Promise<void> {
 	await doPost(`/vmcps/${id}/trigger-update`, {}, opts);
 }
 
@@ -218,8 +221,11 @@ export async function getVMCPInstance(
 	return (await doGet(`/vmcp-instances/${id}`, opts)) as VMCPInstance;
 }
 
-export async function createVMCPInstance(vmcpID: string): Promise<VMCPInstance> {
-	return (await doPost('/vmcp-instances', { vmcpID })) as VMCPInstance;
+export async function createVMCPInstance(
+	vmcpID: string,
+	opts?: { dontLogErrors?: boolean }
+): Promise<VMCPInstance> {
+	return (await doPost('/vmcp-instances', { vmcpID }, opts)) as VMCPInstance;
 }
 
 export async function configureVMCPInstance(
@@ -882,7 +888,7 @@ export async function getProfile(opts?: { fetch?: Fetcher }): Promise<Profile> {
 		return obj.groups.includes(Group.OWNER);
 	};
 	obj.isBootstrapUser = () => {
-		return obj.username === BOOTSTRAP_USER_ID;
+		return obj.currentAuthProvider === BOOTSTRAP_AUTH_PROVIDER;
 	};
 	obj.loaded = true;
 	return obj;
