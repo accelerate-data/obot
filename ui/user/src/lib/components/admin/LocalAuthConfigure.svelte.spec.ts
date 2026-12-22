@@ -296,10 +296,12 @@ describe('LocalAuthConfigure.svelte', () => {
 				return new HttpResponse(null, { status: 204 });
 			});
 			worker.use(http.post('/api/local-auth/users/:id/password', resetPassword));
+			const onClose = vi.fn();
 			const dialog = await renderOpenDialog(LocalAuthConfigure, {
 				provider: localProvider,
 				values: { OBOT_AUTH_PROVIDER_EMAIL_DOMAINS: '*' },
-				onConfigure: vi.fn(async () => undefined)
+				onConfigure: vi.fn(async () => undefined),
+				onClose
 			});
 
 			await expect.element(dialog.getByText('owner@example.com', { exact: true })).toBeVisible();
@@ -321,6 +323,7 @@ describe('LocalAuthConfigure.svelte', () => {
 				expect(resetBody).toEqual({ password: validPassword, requirePasswordChange: true })
 			);
 			expect(resetPassword).toHaveBeenCalledTimes(1);
+			await vi.waitFor(() => expect(onClose).toHaveBeenCalledWith(1));
 		});
 
 		it("doesn't ask for Local's users while Local is only staged", async () => {
