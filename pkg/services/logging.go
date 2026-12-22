@@ -19,16 +19,16 @@ import (
 	crlog "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
+// logrusSlogMirrorEnabled gates the logrus-to-slog mirror. It is on by default
+// so logrus records still reach stdout when no OTel log exporter is installed;
+// services.New turns it off when OTel exports logrus records directly.
+var logrusSlogMirrorEnabled atomic.Bool
+
 // slogAdapter satisfies nah's printf-style log.Logger interface.
 type slogAdapter struct{}
 
 // slogHook re-emits every logrus entry through slog.
 type slogHook struct{}
-
-// logrusSlogMirrorEnabled gates the logrus-to-slog mirror. It is on by default
-// so logrus records still reach stdout when no OTel log exporter is installed;
-// services.New turns it off when OTel exports logrus records directly.
-var logrusSlogMirrorEnabled atomic.Bool
 
 func init() {
 	logrusSlogMirrorEnabled.Store(true)

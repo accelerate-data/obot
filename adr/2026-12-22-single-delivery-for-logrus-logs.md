@@ -7,7 +7,7 @@
 
 ## Related issues
 
-- Studio VD-9181: local test logs default live view is filled (duplicate log records in OTLP and container stdout).
+- [VD-9181](https://linear.app/acceleratedata/issue/VD-9181/local-test-logs-default-live-view-is-filled) — local test logs default live view is filled (duplicate log records in OTLP and container stdout).
 
 ## Related ODPs
 
