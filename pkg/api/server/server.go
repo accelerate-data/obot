@@ -33,10 +33,10 @@ import (
 	"github.com/obot-platform/obot/pkg/storage"
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
-	kclient "sigs.k8s.io/controller-runtime/pkg/client"
-
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/apiserver/pkg/authentication/user"
+	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -77,6 +77,8 @@ type Server struct {
 	crossOrigin *crossOriginGuard
 	// devUI is set when the UI is served by the Vite dev server (dev mode).
 	devUI bool
+	// recoveryEnabled is set when support recovery is on. See EnableRecovery.
+	recoveryEnabled bool
 
 	mux         *http.ServeMux
 	otelHandler http.Handler
@@ -309,6 +311,12 @@ func (s *Server) Wrap(f api.HandlerFunc) http.HandlerFunc {
 		}
 
 		user, err := s.authenticator.Authenticate(req)
+		if err != nil && s.redeemsRecoveryLink(req) {
+			// A locked-out admin's browser often still holds a session that the broken provider can't read. Redeem the
+			// link anonymously instead of refusing it: the grant is the only credential the exchange needs.
+			slog.Debug("Redeeming a support recovery link anonymously after a failed sign-in", "path", req.URL.Path, "error", err)
+			user, err = anonymousUser(req), nil
+		}
 		if err != nil {
 			if isSCIM {
 				writeSCIMAuthenticationError(rw, err)
@@ -332,6 +340,15 @@ func (s *Server) Wrap(f api.HandlerFunc) http.HandlerFunc {
 			// Check if this is a FetchUserGroupsError which indicates an auth provider configuration issue
 			if fetchGroupsErr, ok := authenticationError[*gclient.FetchUserGroupsError](err); ok {
 				httpError(rw, fmt.Sprintf("Authentication provider configuration error: %s. Please contact an administrator to fix the auth provider configuration.", fetchGroupsErr.Message), http.StatusInternalServerError)
+			} else if invalid, ok := authenticationError[*gclient.AgentDelegationInvalidError](err); ok {
+				// An agent's token that acts on behalf of a user no longer does. The agent mints a new one, or asks the
+				// user to approve it again; the response names only that, as its error code.
+				slog.Debug("Refused a token with which an agent acts on behalf of a user", "reason", invalid.Reason)
+				if llm.IsProxyPath(req.URL.Path) {
+					httpError(rw, gclient.AgentDelegationInvalidCode, http.StatusUnauthorized)
+				} else {
+					api.WriteErrorWithReasons(rw, api.NewErrHTTPWithReasons(http.StatusUnauthorized, gclient.AgentDelegationInvalidCode, nil))
+				}
 			} else if denied, ok := authenticationError[*gclient.UserAccessDeniedError](err); ok {
 				// End the browser session, so that the login page is reachable and can say why.
 				http.SetCookie(rw, &http.Cookie{
@@ -340,6 +357,9 @@ func (s *Server) Wrap(f api.HandlerFunc) http.HandlerFunc {
 					Path:   "/",
 					MaxAge: -1,
 				})
+				// Clear the recovery cookie too. A disabled recovery user's would otherwise shadow any other sign-in in
+				// this browser for the rest of the hour.
+				auth.ClearRecoverySessionCookie(rw, strings.HasPrefix(s.baseURL, "https://"))
 				// A browser would show the refusal of a page as a bare text page, and the UI that explains it would
 				// never load, so the browser is sent to the login page instead, which says why.
 				if isPageLoad(req) && req.URL.String() != accountInactiveLoginPath {
@@ -379,6 +399,13 @@ func (s *Server) Wrap(f api.HandlerFunc) http.HandlerFunc {
 			} else if lookupErr, ok := authenticationError[*gclient.UserAccessLookupError](err); ok {
 				slog.Error("Denied request because the user's status could not be checked", "userID", lookupErr.UserID, "error", lookupErr.Err)
 				httpError(rw, "Unable to verify account status. Please try again.", http.StatusServiceUnavailable)
+			} else if denied, ok := authenticationError[*gclient.AgentAccessDeniedError](err); ok {
+				// An agent has no browser session, so there is no cookie to clear and no login page to send it to.
+				httpErr := denied.HTTPError()
+				httpError(rw, httpErr.Message, httpErr.Code)
+			} else if lookupErr, ok := authenticationError[*gclient.AgentAccessLookupError](err); ok {
+				slog.Error("Denied request because the agent's status could not be checked", "agentID", lookupErr.AgentID, "error", lookupErr.Err)
+				httpError(rw, "Unable to verify agent status. Please try again.", http.StatusServiceUnavailable)
 			} else {
 				httpError(rw, err.Error(), http.StatusUnauthorized)
 			}
@@ -428,8 +455,9 @@ func (s *Server) Wrap(f api.HandlerFunc) http.HandlerFunc {
 			}
 		}
 		if isAPI {
-			// SCIM routes are outside /api/, so a SCIM connection's requests are never recorded as user activity.
-			if authenticated {
+			// SCIM routes are outside /api/, so a SCIM connection's requests are never recorded as user activity. Nor
+			// are an agent's: daily activity counts active users, and an agent is not one.
+			if authenticated && !principal.ClaimsAgent(user) {
 				// Best effort
 				if err := s.gatewayClient.AddActivityForToday(req.Context(), user.GetUID()); err != nil {
 					slog.Warn("Failed to add activity tracking for user", "user", user.GetName(), "error", err)
@@ -445,7 +473,8 @@ func (s *Server) Wrap(f api.HandlerFunc) http.HandlerFunc {
 
 		// Enforced after audit logging is installed and refreshed provider cookies are replayed, so
 		// rejected probes stay auditable and a cookie refresh is not lost to a blocked operation.
-		if cmp.Or(user.GetExtra()["password_change_required"]...) == "true" && !passwordChangeRequestAllowed(req, s.devUI) {
+		// A recovery link works whatever session the browser already has.
+		if cmp.Or(user.GetExtra()["password_change_required"]...) == "true" && !passwordChangeRequestAllowed(req, s.devUI) && !s.redeemsRecoveryLink(req) {
 			if req.Pattern != "/" {
 				httpError(rw, "password change required", http.StatusForbidden)
 			} else {
@@ -512,7 +541,10 @@ func (s *Server) Wrap(f api.HandlerFunc) http.HandlerFunc {
 				scim.WriteError(w, code, message)
 			}
 		}
-		if errHTTP := (*types.ErrHTTP)(nil); errors.As(err, &errHTTP) {
+		if withReasons := (*api.ErrHTTPWithReasons)(nil); errors.As(err, &withReasons) && !isSCIM && !llm.IsProxyPath(req.URL.Path) {
+			api.WriteErrorWithReasons(rw, withReasons)
+			shouldLogError = withReasons.Code == http.StatusInternalServerError
+		} else if errHTTP := (*types.ErrHTTP)(nil); errors.As(err, &errHTTP) {
 			writeError(rw, errHTTP.Message, errHTTP.Code)
 			shouldLogError = errHTTP.Code == http.StatusInternalServerError
 		} else if errStatus := (*apierrors.StatusError)(nil); errors.As(err, &errStatus) {
@@ -548,8 +580,38 @@ func (s *Server) ServeDevUI() {
 	s.devUI = true
 }
 
+// EnableRecovery tells the server that support recovery is on, so that a browser can always redeem a recovery link,
+// whatever session it already has (redeemsRecoveryLink).
+func (s *Server) EnableRecovery() {
+	s.recoveryEnabled = true
+}
+
+// redeemsRecoveryLink reports whether support recovery is on and req is one a browser makes to redeem a recovery link:
+// loading /recover and its assets, or posting the grant to the exchange.
+func (s *Server) redeemsRecoveryLink(req *http.Request) bool {
+	if !s.recoveryEnabled {
+		return false
+	}
+	if req.Method == http.MethodPost {
+		return req.URL.Path == "/api/recovery/exchange"
+	}
+	return req.Method == http.MethodGet &&
+		(req.URL.Path == "/recover" || strings.HasPrefix(req.URL.Path, "/recover/") || isStaticAssetPath(req.URL.Path) || s.devUI && isViteDevPath(req.URL.Path))
+}
+
+// anonymousUser returns the principal of a request that no authenticator signed in.
+func anonymousUser(req *http.Request) user.Info {
+	resp, _, _ := authn.Anonymous{}.AuthenticateRequest(req)
+	return resp.User
+}
+
+// isViteDevPath reports whether path is one the Vite dev server serves the UI's modules from.
+func isViteDevPath(path string) bool {
+	return slices.ContainsFunc(viteDevPathPrefixes, func(prefix string) bool { return strings.HasPrefix(path, prefix) })
+}
+
 func passwordChangeRequestAllowed(req *http.Request, devUI bool) bool {
-	if devUI && req.Method == http.MethodGet && slices.ContainsFunc(viteDevPathPrefixes, func(prefix string) bool { return strings.HasPrefix(req.URL.Path, prefix) }) {
+	if devUI && req.Method == http.MethodGet && isViteDevPath(req.URL.Path) {
 		return true
 	}
 	if isStaticAssetPath(req.URL.Path) || req.URL.Path == "/change-password" || strings.HasPrefix(req.URL.Path, "/change-password/") || req.URL.Path == "/activate" || strings.HasPrefix(req.URL.Path, "/activate/") || req.URL.Path == "/oauth2/sign_out" {

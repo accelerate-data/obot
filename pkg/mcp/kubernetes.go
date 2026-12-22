@@ -48,6 +48,10 @@ const (
 	PSABaseline PSAEnforceLevel = "baseline"
 	// PSARestricted heavily restricts pod configurations following security best practices
 	PSARestricted PSAEnforceLevel = "restricted"
+
+	// remoteDeploymentHash marks a deployment cache entry for a server last seen as remote or vMCP. It can never
+	// equal a hosted server's hash (serverID + digest), so a hosted deploy always replaces it.
+	remoteDeploymentHash = "remote"
 )
 
 var (
@@ -83,6 +87,13 @@ type kubernetesBackend struct {
 type kubernetesDeploymentCacheEntry struct {
 	hash    string
 	podName string
+	// hostHeader is the Host podName answered readiness to (see ServerConfig.HostHeader).
+	hostHeader string
+	// prunedScopes records the scopes whose leftover objects were pruned while the server was remote
+	// (hash == remoteDeploymentHash). markRemotePruned adds to it after the entry is stored, so the entry is shared
+	// safely through getDeploymentCache's pointer only because the set is a sync.Map. A pointer, so that entries
+	// can be copied.
+	prunedScopes *sync.Map
 }
 
 type podHealthCheckState struct {
@@ -177,9 +188,26 @@ func (k *kubernetesBackend) ensureServerDeployment(ctx context.Context, server S
 		server.Webhooks[i] = webhook
 	}
 
-	if server.Runtime == types.RuntimeRemote || server.Runtime == types.RuntimeVMCP {
-		// Remove any existing deployment for remote and vMCP servers
-		return server, k.deployServerObjects(ctx, server, nil)
+	if DeploysNothing(server.Runtime) {
+		if cached := k.getDeploymentCache(server.MCPServerName); cached != nil && cached.hash == remoteDeploymentHash {
+			if _, ok := cached.prunedScopes.Load(server.Scope); ok {
+				// The record is this replica's alone: another replica may have deployed the server as hosted since.
+				// The informer cache answers without a LIST. Skip only when no Deployment is there; otherwise the
+				// prune below removes it, since it has the same scope.
+				var deployment appsv1.Deployment
+				if err := k.cachedClient.Get(ctx, kclient.ObjectKey{Name: server.MCPServerName, Namespace: k.mcpNamespace}, &deployment); apierrors.IsNotFound(err) {
+					return server, nil
+				}
+			}
+		}
+		// Remove any existing deployment for runtimes that deploy nothing: leftovers of the shim pods that remote
+		// servers used to run behind, or of this server while it was hosted. Pruning lists every prune type
+		// twice, so do it once per server and scope until the server is shut down or deployed as hosted.
+		if err := k.deployServerObjects(ctx, server, nil); err != nil {
+			return server, err
+		}
+		k.markRemotePruned(server.MCPServerName, server.Scope)
+		return server, nil
 	}
 	// k8sObjects also resolves this image for direct deployServer calls.
 	// Resolve it here so the deployment cache hashes the same image.
@@ -218,19 +246,20 @@ func (k *kubernetesBackend) ensureServerDeployment(ctx context.Context, server S
 	}
 
 	u := fmt.Sprintf("http://%s.%s.svc.%s", server.MCPServerName, k.mcpNamespace, k.mcpClusterDomain)
-	var previousPodName string
+	var previousPodName, previousHostHeader string
 	if cachedDeployment != nil {
-		previousPodName = cachedDeployment.podName
+		previousPodName, previousHostHeader = cachedDeployment.podName, cachedDeployment.hostHeader
 	}
 
-	podName, err := k.updatedMCPPodName(ctx, u, server.MCPServerName, server, previousPodName)
+	podName, hostHeader, err := k.updatedMCPPodName(ctx, u, server.MCPServerName, server, previousPodName, previousHostHeader)
 	if err != nil {
 		return ServerConfig{}, err
 	}
 
 	k.setDeploymentCache(server.MCPServerName, kubernetesDeploymentCacheEntry{
-		hash:    serverConfigHash,
-		podName: podName,
+		hash:       serverConfigHash,
+		podName:    podName,
+		hostHeader: hostHeader,
 	})
 
 	fullURL := fmt.Sprintf("%s/%s", u, strings.TrimPrefix(server.ContainerPath, "/"))
@@ -238,6 +267,8 @@ func (k *kubernetesBackend) ensureServerDeployment(ctx context.Context, server S
 	// Use the pod name as the scope, so we get a new session if the pod restarts. MCP sessions aren't persistent on the server side.
 	return ServerConfig{
 		URL:                     fullURL,
+		Internal:                true,
+		HostHeader:              hostHeader,
 		MCPServerName:           server.MCPServerName,
 		Audiences:               server.Audiences,
 		AuditLogMetadata:        server.AuditLogMetadata,
@@ -417,7 +448,7 @@ func (k *kubernetesBackend) k8sObjects(ctx context.Context, server ServerConfig)
 	if server.Runtime == types.RuntimeOpenAPI {
 		server.ContainerImage = k.openAPIImage
 	}
-	if server.Runtime == types.RuntimeRemote || server.Runtime == types.RuntimeVMCP {
+	if DeploysNothing(server.Runtime) {
 		return nil, nil
 	}
 
@@ -900,7 +931,9 @@ func analyzePodStatusWithClient(ctx context.Context, pod *corev1.Pod, server Ser
 	return true, fmt.Errorf("pod in phase %s, waiting for containers to be ready", pod.Status.Phase)
 }
 
-func (k *kubernetesBackend) updatedMCPPodName(ctx context.Context, url, id string, server ServerConfig, previousPodName string) (string, error) {
+// updatedMCPPodName also returns the Host the pod answered readiness to: previousHostHeader when the pod is unchanged
+// and readiness is skipped.
+func (k *kubernetesBackend) updatedMCPPodName(ctx context.Context, url, id string, server ServerConfig, previousPodName, previousHostHeader string) (string, string, error) {
 	// Wait for the deployment to be ready, checking pod status on each update to fail fast on permanent errors.
 	var (
 		totalWatchDur time.Duration
@@ -957,7 +990,7 @@ func (k *kubernetesBackend) updatedMCPPodName(ctx context.Context, url, id strin
 
 		// Errors from pod analysis or explicit deadlines are authoritative; retry only watch-level failures.
 		if errors.Is(err, context.DeadlineExceeded) {
-			return "", fmt.Errorf("%w: timeout waiting for deployment readiness", ErrHealthCheckTimeout)
+			return "", "", fmt.Errorf("%w: timeout waiting for deployment readiness", ErrHealthCheckTimeout)
 		}
 		if errors.Is(err, ErrHealthCheckTimeout) ||
 			errors.Is(err, ErrPodCrashLoopBackOff) ||
@@ -966,14 +999,14 @@ func (k *kubernetesBackend) updatedMCPPodName(ctx context.Context, url, id strin
 			errors.Is(err, ErrPodConfigurationFailed) ||
 			errors.Is(err, ErrHealthCheckFailed) ||
 			errors.Is(err, context.Canceled) {
-			return "", err
+			return "", "", err
 		}
 
 		lastErr = err
 		slog.Debug("retrying MCP deployment watch after error", "id", id, "attempt", watchAttempt+1, "error", err)
 	}
 	if totalWatchDur >= server.StartupTimeout {
-		return "", fmt.Errorf("%w after %d watch retries: %v", ErrHealthCheckTimeout, watchAttempt, lastErr)
+		return "", "", fmt.Errorf("%w after %d watch retries: %v", ErrHealthCheckTimeout, watchAttempt, lastErr)
 	}
 
 	// Deployment is ready. Get the pod name that is currently running.
@@ -987,7 +1020,7 @@ func (k *kubernetesBackend) updatedMCPPodName(ctx context.Context, url, id strin
 			"app": id,
 		}),
 	}); err != nil {
-		return "", fmt.Errorf("failed to list MCP pods: %w", err)
+		return "", "", fmt.Errorf("failed to list MCP pods: %w", err)
 	}
 
 	var newestCreatedTime metav1.Time
@@ -999,18 +1032,19 @@ func (k *kubernetesBackend) updatedMCPPodName(ctx context.Context, url, id strin
 	}
 
 	if podName == "" {
-		return "", fmt.Errorf("%w: deployment ready but no running pods found", ErrHealthCheckTimeout)
+		return "", "", fmt.Errorf("%w: deployment ready but no running pods found", ErrHealthCheckTimeout)
 	}
 
 	if podName == previousPodName {
-		return podName, nil
+		return podName, previousHostHeader, nil
 	}
 
-	if err = ensureServerReady(ctx, url, server); err != nil {
-		return "", fmt.Errorf("failed to ensure MCP server is ready: %w", err)
+	hostHeader, err := ensureServerReady(ctx, url, server)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to ensure MCP server is ready: %w", err)
 	}
 
-	return podName, nil
+	return podName, hostHeader, nil
 }
 
 func (k *kubernetesBackend) getDeploymentCache(mcpServerName string) *kubernetesDeploymentCacheEntry {
@@ -1025,6 +1059,21 @@ func (k *kubernetesBackend) setDeploymentCache(mcpServerName string, entry kuber
 	defer k.deploymentCacheMu.Unlock()
 
 	k.deploymentCache[mcpServerName] = &entry
+}
+
+// markRemotePruned records that the leftover objects of a remote or vMCP server were pruned for scope. A hosted
+// entry is replaced, since the server is no longer hosted.
+func (k *kubernetesBackend) markRemotePruned(mcpServerName, scope string) {
+	k.deploymentCacheMu.Lock()
+	defer k.deploymentCacheMu.Unlock()
+
+	cached := k.deploymentCache[mcpServerName]
+	if cached == nil || cached.hash != remoteDeploymentHash {
+		cached = &kubernetesDeploymentCacheEntry{hash: remoteDeploymentHash, prunedScopes: new(sync.Map)}
+		k.deploymentCache[mcpServerName] = cached
+	}
+	// Under deploymentCacheMu, so the scope can't be added to an entry a hosted deploy has just replaced.
+	cached.prunedScopes.Store(scope, struct{}{})
 }
 
 func (k *kubernetesBackend) deleteDeploymentCache(mcpServerName string) {

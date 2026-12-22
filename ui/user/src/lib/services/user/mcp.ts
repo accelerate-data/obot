@@ -1,3 +1,4 @@
+import type { LaunchFormData } from '$lib/components/mcp/CatalogConfigureForm.svelte';
 import { encodeUtf8ToBase64 } from '$lib/format';
 import { m } from '$lib/i18n';
 import { mcpServersAndEntries, profile } from '$lib/stores';
@@ -48,7 +49,7 @@ export function getMCPDisplayName(
 
 export function supportsMCPBackendDetails(item?: { manifest?: { runtime?: string } }): boolean {
 	const runtime = item?.manifest?.runtime;
-	return runtime !== 'remote';
+	return runtime !== 'remote' && runtime !== 'builtin';
 }
 
 export function isValidMcpConfig(mcpConfig: MCPServerInfo): boolean {
@@ -144,6 +145,37 @@ export function getManifestConfiguration(
 		headers: (manifest.config ?? [])
 			.filter((field) => field.usage === 'header' && !field.userAllowed)
 			.map(({ usage: _usage, ...field }) => ({ ...field, value: field.value ?? '' }))
+	};
+}
+
+// The configuration form for a temporary instance of a catalog entry (tool previews, OAuth
+// debugging), with every value left for the user to fill in. needsForm is false when there is
+// nothing to fill in.
+export function getTemporaryInstanceForm(
+	manifest?: MCPCatalogEntryServerManifest | MCPServer | SystemMCPServerCatalogEntryManifest
+): { form: LaunchFormData; needsForm: boolean } {
+	const remoteConfig = manifest && 'remoteConfig' in manifest ? manifest.remoteConfig : undefined;
+	const hostname = remoteConfig && 'hostname' in remoteConfig && remoteConfig.hostname;
+	const { env, headers } = getManifestConfiguration(manifest);
+	const form: LaunchFormData = {
+		name: '',
+		envs: env.map((env) => ({ ...env, value: '' })),
+		headers: headers.map((header) => ({ ...header, value: '' })),
+		...(hostname ? { hostname, url: '' } : {})
+	};
+	return { form, needsForm: Boolean(env.length || headers.length || hostname) };
+}
+
+// The {config, url} body that builds a temporary instance from a filled-in form.
+export function getTemporaryInstanceBody(form?: LaunchFormData): {
+	config: Record<string, string>;
+	url?: string;
+} {
+	return {
+		url: form?.url,
+		config: Object.fromEntries(
+			[...(form?.headers ?? []), ...(form?.envs ?? [])].map((field) => [field.key, field.value])
+		)
 	};
 }
 
@@ -266,6 +298,7 @@ const MCP_VALUE_LABELS: Record<string, () => string> = {
 	Connected: m.core_mcp_value_connected,
 	'Requires OAuth Config': m.core_mcp_value_requires_oauth_config,
 	'Configuration Required': m.core_mcp_value_configuration_required,
+	'Built-in': m.core_mcp_value_builtin,
 	Hosted: m.core_mcp_value_hosted,
 	Remote: m.core_mcp_value_remote,
 	Deployment: m.core_mcp_value_deployment,
@@ -398,7 +431,7 @@ export function convertEntriesToTableData(
 							0
 						)
 					: (entry.userCount ?? 0),
-				editable: !entry.sourceURL,
+				editable: entry.manifest.runtime !== 'builtin' && !entry.sourceURL,
 				type: getServerTypeLabel(entry),
 				created: entry.created,
 				registry,
@@ -510,6 +543,7 @@ export function getServerTypeLabel(server?: MCPCatalogServer | MCPCatalogEntry) 
 
 	const runtime = server.manifest.runtime;
 	if (runtime === 'remote') return 'Remote';
+	if (runtime === 'builtin') return 'Built-in';
 
 	return 'Hosted';
 }
@@ -1207,4 +1241,17 @@ export function isMcpLoginURL(value: string): boolean {
 	} catch {
 		return false;
 	}
+}
+
+// The command that completes a localhost-callback login on the user's own machine. Only the attempt
+// endpoint belongs in it: query parameters (including the display name) and fragments are browser-only
+// hints. Double quotes work in Command Prompt, PowerShell, and POSIX shells, so the characters those
+// shells could expand inside double quotes are percent-encoded.
+export function mcpLoginCommand(loginURL: string): string {
+	const endpoint = new URL(loginURL, window.location.origin);
+	const argument = `${endpoint.origin}${endpoint.pathname}`.replace(
+		/[\x21\x24\x60]/g,
+		(char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`
+	);
+	return `obot mcp login "${argument}"`;
 }

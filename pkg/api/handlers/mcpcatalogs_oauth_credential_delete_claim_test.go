@@ -70,10 +70,10 @@ func TestDeleteOAuthCredentialsRetainsSiblingDeploymentsAndClearsEveryUserToken(
 		seedCatalogOwnedOAuthToken(t, rawDB, "single-user", server.Name, entry.Spec.Manifest.RemoteConfig.FixedURL, entry.Name, "server-token-"+server.Name)
 	}
 	conf := &oauth2.Config{ClientID: "saved-client", ClientSecret: "saved-secret"}
-	if err := gateway.ReplaceMCPOAuthToken(t.Context(), unrelatedInstance.Spec.UserID, unrelatedInstance.Name, entry.Spec.Manifest.RemoteConfig.FixedURL, "", conf, &oauth2.Token{AccessToken: "unrelated-instance-token"}); err != nil {
+	if err := gateway.ReplaceMCPOAuthToken(t.Context(), unrelatedInstance.Spec.UserID, unrelatedInstance.Name, entry.Spec.Manifest.RemoteConfig.FixedURL, "", "", conf, &oauth2.Token{AccessToken: "unrelated-instance-token"}); err != nil {
 		t.Fatalf("seed unrelated instance token: %v", err)
 	}
-	if err := gateway.ReplaceMCPOAuthToken(t.Context(), "single-user", unrelatedServer.Name, entry.Spec.Manifest.RemoteConfig.FixedURL, "", conf, &oauth2.Token{AccessToken: "unrelated-server-token"}); err != nil {
+	if err := gateway.ReplaceMCPOAuthToken(t.Context(), "single-user", unrelatedServer.Name, entry.Spec.Manifest.RemoteConfig.FixedURL, "", "", conf, &oauth2.Token{AccessToken: "unrelated-server-token"}); err != nil {
 		t.Fatalf("seed unrelated server token: %v", err)
 	}
 	clear(triggered)
@@ -119,19 +119,19 @@ func TestDeleteOAuthCredentialsRetainsSiblingDeploymentsAndClearsEveryUserToken(
 		}
 	}
 	for _, instance := range instances {
-		if _, err := gateway.GetMCPOAuthToken(t.Context(), instance.Spec.UserID, instance.Name, entry.Spec.Manifest.RemoteConfig.FixedURL); !errors.Is(err, gorm.ErrRecordNotFound) {
+		if _, err := gateway.GetMCPOAuthToken(t.Context(), instance.Spec.UserID, instance.Name, entry.Spec.Manifest.RemoteConfig.FixedURL, ""); !errors.Is(err, gorm.ErrRecordNotFound) {
 			t.Fatalf("user token for %s remains: %v", instance.Name, err)
 		}
 	}
 	for _, server := range servers {
-		if _, err := gateway.GetMCPOAuthToken(t.Context(), "single-user", server.Name, entry.Spec.Manifest.RemoteConfig.FixedURL); !errors.Is(err, gorm.ErrRecordNotFound) {
+		if _, err := gateway.GetMCPOAuthToken(t.Context(), "single-user", server.Name, entry.Spec.Manifest.RemoteConfig.FixedURL, ""); !errors.Is(err, gorm.ErrRecordNotFound) {
 			t.Fatalf("server-name token for %s remains: %v", server.Name, err)
 		}
 	}
-	if _, err := gateway.GetMCPOAuthToken(t.Context(), unrelatedInstance.Spec.UserID, unrelatedInstance.Name, entry.Spec.Manifest.RemoteConfig.FixedURL); err != nil {
+	if _, err := gateway.GetMCPOAuthToken(t.Context(), unrelatedInstance.Spec.UserID, unrelatedInstance.Name, entry.Spec.Manifest.RemoteConfig.FixedURL, ""); err != nil {
 		t.Fatalf("unrelated instance token was removed: %v", err)
 	}
-	if _, err := gateway.GetMCPOAuthToken(t.Context(), "single-user", unrelatedServer.Name, entry.Spec.Manifest.RemoteConfig.FixedURL); err != nil {
+	if _, err := gateway.GetMCPOAuthToken(t.Context(), "single-user", unrelatedServer.Name, entry.Spec.Manifest.RemoteConfig.FixedURL, ""); err != nil {
 		t.Fatalf("unrelated server token was removed: %v", err)
 	}
 	for _, rule := range rules {

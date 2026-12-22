@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/obot-platform/obot/pkg/gateway/client"
+	gatewaytypes "github.com/obot-platform/obot/pkg/gateway/types"
 	"github.com/obot-platform/obot/pkg/mcp"
 	"golang.org/x/oauth2"
 )
@@ -67,6 +68,24 @@ func (sm *stateManager) createToken(ctx context.Context, state, code, errorStr, 
 		}
 	}
 
+	conf, token, err := sm.exchange(ctx, ps, code)
+	if err != nil {
+		_ = sm.gatewayClient.DeleteMCPOAuthPendingState(ctx, ps.HashedState)
+		// The exchange error can quote the provider's response body, which may
+		// echo the client secret or the code, so it never leaves this process.
+		return ps.OAuthAuthRequestID, ps.MCPID, &oauthCallbackError{Code: "token_exchange_failed", Err: fmt.Errorf("failed to exchange code: %w", err)}
+	}
+
+	if err := sm.gatewayClient.CommitMCPOAuthPendingStateToken(ctx, ps, ps.OAuthAuthRequestID, conf, token); err != nil {
+		return ps.OAuthAuthRequestID, ps.MCPID, &oauthCallbackError{Code: "server_error", Err: err}
+	}
+
+	return ps.OAuthAuthRequestID, ps.MCPID, nil
+}
+
+// exchange exchanges the code that the callback of the consumed pending authorization ps received for a token, at the
+// token endpoint and with the client ps recorded, through the server's tunnel when it has one.
+func (sm *stateManager) exchange(ctx context.Context, ps *gatewaytypes.MCPOAuthPendingState, code string) (*oauth2.Config, *oauth2.Token, error) {
 	conf := &oauth2.Config{
 		ClientID:     ps.ClientID,
 		ClientSecret: ps.ClientSecret,
@@ -85,7 +104,7 @@ func (sm *stateManager) createToken(ctx context.Context, state, code, errorStr, 
 	if sm.tokenClient != nil {
 		httpClient, err := sm.tokenClient(ps.TunnelName)
 		if err != nil {
-			return ps.OAuthAuthRequestID, ps.MCPID, fmt.Errorf("failed to create OAuth token client: %w", err)
+			return nil, nil, fmt.Errorf("failed to create OAuth token client: %w", err)
 		}
 
 		if httpClient != nil {
@@ -95,15 +114,7 @@ func (sm *stateManager) createToken(ctx context.Context, state, code, errorStr, 
 
 	token, err := mcp.ExchangeOAuthToken(exchangeCtx, conf, code, ps.Verifier, ps.ResourceURL)
 	if err != nil {
-		_ = sm.gatewayClient.DeleteMCPOAuthPendingState(ctx, ps.HashedState)
-		// The exchange error can quote the provider's response body, which may
-		// echo the client secret or the code, so it never leaves this process.
-		return ps.OAuthAuthRequestID, ps.MCPID, &oauthCallbackError{Code: "token_exchange_failed", Err: fmt.Errorf("failed to exchange code: %w", err)}
+		return nil, nil, fmt.Errorf("failed to exchange code: %w", err)
 	}
-
-	if err := sm.gatewayClient.CommitMCPOAuthPendingStateToken(ctx, ps, ps.OAuthAuthRequestID, conf, token); err != nil {
-		return ps.OAuthAuthRequestID, ps.MCPID, &oauthCallbackError{Code: "server_error", Err: err}
-	}
-
-	return ps.OAuthAuthRequestID, ps.MCPID, nil
+	return conf, token, nil
 }

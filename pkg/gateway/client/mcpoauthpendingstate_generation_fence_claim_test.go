@@ -112,7 +112,7 @@ func TestCommitMCPOAuthPendingStateTokenFencesStaticOnlyEntries(t *testing.T) {
 		if err := c.CommitMCPOAuthPendingStateToken(t.Context(), pending, pending.OAuthAuthRequestID, conf, &oauth2.Token{AccessToken: "legacy-access"}); err != nil {
 			t.Fatalf("commit legacy dynamic grant: %v", err)
 		}
-		stored, err := c.GetMCPOAuthToken(t.Context(), fenceTestUser, fenceTestMCPID, fenceTestURL)
+		stored, err := c.GetMCPOAuthToken(t.Context(), fenceTestUser, fenceTestMCPID, fenceTestURL, "")
 		if err != nil {
 			t.Fatalf("load legacy dynamic grant: %v", err)
 		}
@@ -141,7 +141,7 @@ func TestCommitMCPOAuthPendingStateTokenFencesStaticOnlyEntries(t *testing.T) {
 		if err := c.CommitMCPOAuthPendingStateToken(t.Context(), pending, pending.OAuthAuthRequestID, conf, &oauth2.Token{AccessToken: "dynamic-access"}); err != nil {
 			t.Fatalf("commit dynamic grant: %v", err)
 		}
-		stored, err := c.GetMCPOAuthToken(t.Context(), fenceTestUser, fenceTestMCPID, fenceTestURL)
+		stored, err := c.GetMCPOAuthToken(t.Context(), fenceTestUser, fenceTestMCPID, fenceTestURL, "")
 		if err != nil {
 			t.Fatalf("load dynamic grant: %v", err)
 		}
@@ -160,7 +160,7 @@ func TestCommitMCPOAuthPendingStateTokenFencesStaticOnlyEntries(t *testing.T) {
 		if err := c.CommitMCPOAuthPendingStateToken(t.Context(), pending, pending.OAuthAuthRequestID, conf, &oauth2.Token{AccessToken: "static-access"}); err != nil {
 			t.Fatalf("commit static grant: %v", err)
 		}
-		stored, err := c.GetMCPOAuthToken(t.Context(), fenceTestUser, fenceTestMCPID, fenceTestURL)
+		stored, err := c.GetMCPOAuthToken(t.Context(), fenceTestUser, fenceTestMCPID, fenceTestURL, "")
 		if err != nil {
 			t.Fatalf("load static grant: %v", err)
 		}

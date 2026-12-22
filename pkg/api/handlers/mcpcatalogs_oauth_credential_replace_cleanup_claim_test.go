@@ -51,7 +51,7 @@ func TestReplaceOAuthCredentialsCleanupFailureLeavesNewConfigurationAndRequiresF
 	if credential.Secrets["CLIENT_ID"] != "candidate-client" || credential.Secrets["CLIENT_SECRET"] != "candidate-secret" {
 		t.Fatalf("replacement credential after cleanup failure = %#v", credential.Secrets)
 	}
-	if _, err := gateway.GetMCPOAuthToken(t.Context(), instance.Spec.UserID, instance.Name, entry.Spec.Manifest.RemoteConfig.FixedURL); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if _, err := gateway.GetMCPOAuthToken(t.Context(), instance.Spec.UserID, instance.Name, entry.Spec.Manifest.RemoteConfig.FixedURL, ""); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("instance token remained after cleanup trigger failure: %v", err)
 	}
 
@@ -150,12 +150,12 @@ func TestReplaceOAuthCredentialsAtomicallySwapsAppAndClearsOnlyMatchingTokens(t 
 	}
 
 	for _, mcpID := range []string{server.Name, instance.Name} {
-		if _, err := gateway.GetMCPOAuthToken(t.Context(), instance.Spec.UserID, mcpID, entry.Spec.Manifest.RemoteConfig.FixedURL); !errors.Is(err, gorm.ErrRecordNotFound) {
+		if _, err := gateway.GetMCPOAuthToken(t.Context(), instance.Spec.UserID, mcpID, entry.Spec.Manifest.RemoteConfig.FixedURL, ""); !errors.Is(err, gorm.ErrRecordNotFound) {
 			t.Fatalf("old matching token for %s survived OAuth app replacement: %v", mcpID, err)
 		}
 	}
 	for _, mcpID := range []string{unrelatedServer.Name, unrelatedInstance.Name} {
-		if _, err := gateway.GetMCPOAuthToken(t.Context(), instance.Spec.UserID, mcpID, entry.Spec.Manifest.RemoteConfig.FixedURL); err != nil {
+		if _, err := gateway.GetMCPOAuthToken(t.Context(), instance.Spec.UserID, mcpID, entry.Spec.Manifest.RemoteConfig.FixedURL, ""); err != nil {
 			t.Fatalf("unrelated token for %s was removed: %v", mcpID, err)
 		}
 	}

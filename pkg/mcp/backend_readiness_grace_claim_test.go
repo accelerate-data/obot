@@ -35,7 +35,7 @@ func TestEnsureServerReadyToleratesTransientInternalServerError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 
-	if err := ensureServerReady(ctx, server.URL+"/", ServerConfig{HealthzPath: "healthz"}); err != nil {
+	if _, err := ensureServerReady(ctx, server.URL+"/", ServerConfig{HealthzPath: "healthz"}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if calls != 3 {
@@ -52,7 +52,7 @@ func TestEnsureServerReadyFailsOnPersistentInternalServerError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
 
-	err := ensureServerReady(ctx, server.URL+"/", ServerConfig{HealthzPath: "healthz"})
+	_, err := ensureServerReady(ctx, server.URL+"/", ServerConfig{HealthzPath: "healthz"})
 	if !errors.Is(err, ErrHealthCheckFailed) {
 		t.Fatalf("expected ErrHealthCheckFailed, got %v", err)
 	}
@@ -74,7 +74,7 @@ func TestEnsureHTTPGetOKFailsFastWhenInternalServerErrorGraceIsZero(t *testing.T
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	if err := ensureHTTPGetOK(ctx, server.Client(), server.URL+"/healthz", 0); !errors.Is(err, ErrHealthCheckFailed) {
+	if _, err := ensureHTTPGetOKWithGrace(ctx, server.Client(), server.URL+"/healthz", "", 0); !errors.Is(err, ErrHealthCheckFailed) {
 		t.Fatalf("expected ErrHealthCheckFailed, got %v", err)
 	}
 	if calls != 1 {
@@ -94,7 +94,7 @@ func TestEnsureHTTPGetOKGivesUpAfterInternalServerErrorGrace(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	if err := ensureHTTPGetOK(ctx, server.Client(), server.URL+"/healthz", 200*time.Millisecond); !errors.Is(err, ErrHealthCheckFailed) {
+	if _, err := ensureHTTPGetOKWithGrace(ctx, server.Client(), server.URL+"/healthz", "", 200*time.Millisecond); !errors.Is(err, ErrHealthCheckFailed) {
 		t.Fatalf("expected ErrHealthCheckFailed, got %v", err)
 	}
 	if ctx.Err() != nil {
@@ -126,7 +126,7 @@ func TestEnsureHTTPGetOKInternalServerErrorGraceSurvivesInterleavedStatuses(t *t
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	if err := ensureHTTPGetOK(ctx, server.Client(), server.URL+"/healthz", 200*time.Millisecond); !errors.Is(err, ErrHealthCheckFailed) {
+	if _, err := ensureHTTPGetOKWithGrace(ctx, server.Client(), server.URL+"/healthz", "", 200*time.Millisecond); !errors.Is(err, ErrHealthCheckFailed) {
 		t.Fatalf("expected ErrHealthCheckFailed, got %v", err)
 	}
 	if ctx.Err() != nil {

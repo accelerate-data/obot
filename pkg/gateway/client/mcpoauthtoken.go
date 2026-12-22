@@ -76,9 +76,16 @@ func MCPStaticOAuthCredentialReady(secrets map[string]string, fixedURL string) b
 		strings.TrimSpace(secrets["CLIENT_SECRET"]) != ""
 }
 
-func (c *Client) GetMCPOAuthToken(ctx context.Context, userID, mcpID, url string) (*types.MCPOAuthToken, error) {
+// GetMCPOAuthToken returns the user's grant for the MCP server reached at url through tunnelName, empty for a direct
+// connection. A grant obtained through another route is not returned.
+func (c *Client) GetMCPOAuthToken(ctx context.Context, userID, mcpID, url, tunnelName string) (*types.MCPOAuthToken, error) {
+	return c.getMCPOAuthToken(ctx, c.db.WithContext(ctx), userID, mcpID, url, tunnelName)
+}
+
+// getMCPOAuthToken is GetMCPOAuthToken through db, which may be a transaction.
+func (c *Client) getMCPOAuthToken(ctx context.Context, db *gorm.DB, userID, mcpID, url, tunnelName string) (*types.MCPOAuthToken, error) {
 	var tokens []types.MCPOAuthToken
-	err := c.db.WithContext(ctx).Where("mcp_id = ? AND user_id = ?", mcpID, userID).Find(&tokens).Error
+	err := db.Where("mcp_id = ? AND user_id = ?", mcpID, userID).Find(&tokens).Error
 	if err != nil {
 		return nil, err
 	}
@@ -98,6 +105,9 @@ func (c *Client) GetMCPOAuthToken(ctx context.Context, userID, mcpID, url string
 		}
 
 		token = tokens[0]
+	}
+	if !types.GrantRouteMatches(token.TunnelName, tunnelName) {
+		return nil, gorm.ErrRecordNotFound
 	}
 
 	if err = c.decryptMCPOAuthToken(ctx, &token); err != nil {
@@ -130,12 +140,12 @@ func (c *Client) MCPOAuthDiscoveryRevision(ctx context.Context, userID string, m
 	return utils.Digest([]any{userID, grants}), nil
 }
 
-func (c *Client) ReplaceMCPOAuthToken(ctx context.Context, userID, mcpID, url, oauthAuthRequestID string, oauthConf *oauth2.Config, token *oauth2.Token, challenge ...string) error {
-	return c.saveMCPOAuthToken(ctx, userID, mcpID, url, oauthAuthRequestID, "", "", oauthConf, token, nil, firstChallenge(challenge))
+func (c *Client) ReplaceMCPOAuthToken(ctx context.Context, userID, mcpID, url, tunnelName, oauthAuthRequestID string, oauthConf *oauth2.Config, token *oauth2.Token, challenge ...string) error {
+	return c.saveMCPOAuthToken(ctx, userID, mcpID, url, tunnelName, oauthAuthRequestID, "", "", oauthConf, token, nil, firstChallenge(challenge))
 }
 
-func (c *Client) RefreshMCPOAuthToken(ctx context.Context, userID, mcpID, url, grantID string, oauthConf *oauth2.Config, token *oauth2.Token) error {
-	return c.saveMCPOAuthToken(ctx, userID, mcpID, url, "", "", "", oauthConf, token, &grantID, "")
+func (c *Client) RefreshMCPOAuthToken(ctx context.Context, userID, mcpID, url, tunnelName, grantID string, oauthConf *oauth2.Config, token *oauth2.Token) error {
+	return c.saveMCPOAuthToken(ctx, userID, mcpID, url, tunnelName, "", "", "", oauthConf, token, &grantID, "")
 }
 
 func firstChallenge(challenge []string) string {
@@ -145,24 +155,24 @@ func firstChallenge(challenge []string) string {
 	return ""
 }
 
-func (c *Client) ReplaceMCPOAuthTokenWithCatalogCredentialGenerationFence(ctx context.Context, userID, mcpID, url, oauthAuthRequestID, catalogEntryName, catalogCredentialGeneration string, oauthConf *oauth2.Config, token *oauth2.Token, challenge ...string) error {
+func (c *Client) ReplaceMCPOAuthTokenWithCatalogCredentialGenerationFence(ctx context.Context, userID, mcpID, url, tunnelName, oauthAuthRequestID, catalogEntryName, catalogCredentialGeneration string, oauthConf *oauth2.Config, token *oauth2.Token, challenge ...string) error {
 	if catalogEntryName == "" {
-		return c.ReplaceMCPOAuthToken(ctx, userID, mcpID, url, oauthAuthRequestID, oauthConf, token, challenge...)
+		return c.ReplaceMCPOAuthToken(ctx, userID, mcpID, url, tunnelName, oauthAuthRequestID, oauthConf, token, challenge...)
 	}
 	return c.withCatalogCredentialGenerationFence(ctx, mcpID, url, catalogEntryName, catalogCredentialGeneration, oauthConf, func() error {
-		return c.saveMCPOAuthToken(ctx, userID, mcpID, url, oauthAuthRequestID, catalogEntryName, catalogCredentialGeneration, oauthConf, token, nil, firstChallenge(challenge))
+		return c.saveMCPOAuthToken(ctx, userID, mcpID, url, tunnelName, oauthAuthRequestID, catalogEntryName, catalogCredentialGeneration, oauthConf, token, nil, firstChallenge(challenge))
 	})
 }
 
 // RefreshMCPOAuthTokenWithCatalogCredentialGenerationFence stores a refreshed grant only while the
 // catalog credential that issued it is still current, so a refresh racing a credential rotation
 // cannot persist a token minted under the replaced client.
-func (c *Client) RefreshMCPOAuthTokenWithCatalogCredentialGenerationFence(ctx context.Context, userID, mcpID, url, grantID, catalogEntryName, catalogCredentialGeneration string, oauthConf *oauth2.Config, token *oauth2.Token) error {
+func (c *Client) RefreshMCPOAuthTokenWithCatalogCredentialGenerationFence(ctx context.Context, userID, mcpID, url, tunnelName, grantID, catalogEntryName, catalogCredentialGeneration string, oauthConf *oauth2.Config, token *oauth2.Token) error {
 	if catalogEntryName == "" {
-		return c.RefreshMCPOAuthToken(ctx, userID, mcpID, url, grantID, oauthConf, token)
+		return c.RefreshMCPOAuthToken(ctx, userID, mcpID, url, tunnelName, grantID, oauthConf, token)
 	}
 	return c.withCatalogCredentialGenerationFence(ctx, mcpID, url, catalogEntryName, catalogCredentialGeneration, oauthConf, func() error {
-		return c.saveMCPOAuthToken(ctx, userID, mcpID, url, "", catalogEntryName, catalogCredentialGeneration, oauthConf, token, &grantID, "")
+		return c.saveMCPOAuthToken(ctx, userID, mcpID, url, tunnelName, "", catalogEntryName, catalogCredentialGeneration, oauthConf, token, &grantID, "")
 	})
 }
 
@@ -214,7 +224,7 @@ func (c *Client) validateCatalogOAuthCredential(ctx context.Context, mcpID, url,
 	return nil
 }
 
-func (c *Client) CatalogEntryForCurrentOAuthCredential(ctx context.Context, userID, mcpID, url string, oauthConf *oauth2.Config) (string, error) {
+func (c *Client) CatalogEntryForCurrentOAuthCredential(ctx context.Context, userID, mcpID, url, tunnelName string, oauthConf *oauth2.Config) (string, error) {
 	if c.storageClient == nil {
 		return "", nil
 	}
@@ -242,7 +252,7 @@ func (c *Client) CatalogEntryForCurrentOAuthCredential(ctx context.Context, user
 	if entry.Spec.Manifest.RemoteConfig.StaticOAuthRequired {
 		return "", ErrMCPOAuthCatalogCredentialChanged
 	}
-	if _, err := c.GetMCPOAuthToken(ctx, userID, mcpID, url); err != nil {
+	if _, err := c.GetMCPOAuthToken(ctx, userID, mcpID, url, tunnelName); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return "", ErrMCPOAuthCatalogCredentialChanged
 		}
@@ -265,7 +275,7 @@ func (c *Client) CatalogEntryForCurrentOAuthCredential(ctx context.Context, user
 // per-user connection lock and refuses a revoked connection before upstream's
 // grant-preserving transaction runs, so a callback or refresh racing a revoke
 // cannot resurrect the grant.
-func (c *Client) saveMCPOAuthToken(ctx context.Context, userID, mcpID, url, oauthAuthRequestID, catalogEntryName, generation string, oauthConf *oauth2.Config, token *oauth2.Token, refreshGrantID *string, challenge string) error {
+func (c *Client) saveMCPOAuthToken(ctx context.Context, userID, mcpID, url, tunnelName, oauthAuthRequestID, catalogEntryName, generation string, oauthConf *oauth2.Config, token *oauth2.Token, refreshGrantID *string, challenge string) error {
 	release, err := c.AcquireCredentialLock(ctx, mcpOAuthUserConnectionLock(userID, mcpID))
 	if err != nil {
 		return err
@@ -278,12 +288,19 @@ func (c *Client) saveMCPOAuthToken(ctx context.Context, userID, mcpID, url, oaut
 	if revoked != 0 {
 		return ErrMCPOAuthConnectionRevoked
 	}
+	return c.saveMCPOAuthTokenIn(ctx, c.db.WithContext(ctx), userID, mcpID, url, tunnelName, oauthAuthRequestID, catalogEntryName, generation, oauthConf, token, refreshGrantID, challenge)
+}
+
+// saveMCPOAuthTokenIn is saveMCPOAuthToken through db, which may be a transaction, in which it saves the token in a
+// nested one.
+func (c *Client) saveMCPOAuthTokenIn(ctx context.Context, db *gorm.DB, userID, mcpID, url, tunnelName, oauthAuthRequestID, catalogEntryName, generation string, oauthConf *oauth2.Config, token *oauth2.Token, refreshGrantID *string, challenge string) error {
 	t := &types.MCPOAuthToken{
 		GrantID:                     rand.Text(),
 		UpstreamChallenge:           challenge,
 		UserID:                      userID,
 		MCPID:                       mcpID,
 		URL:                         url,
+		TunnelName:                  &tunnelName,
 		CatalogEntryName:            catalogEntryName,
 		CatalogCredentialGeneration: generation,
 		OAuthAuthRequestID:          oauthAuthRequestID,
@@ -296,14 +313,13 @@ func (c *Client) saveMCPOAuthToken(ctx context.Context, userID, mcpID, url, oaut
 		ClientSecret:                oauthConf.ClientSecret,
 		Endpoint:                    oauthConf.Endpoint,
 		RedirectURL:                 oauthConf.RedirectURL,
-		Scopes:                      strings.Join(oauthConf.Scopes, " "),
-	}
+		Scopes:                      strings.Join(oauthConf.Scopes, " ")}
 
 	if err := c.encryptMCPOAuthToken(ctx, t); err != nil {
 		return fmt.Errorf("failed to encrypt token: %w", err)
 	}
 
-	if err := c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	if err := db.Transaction(func(tx *gorm.DB) error {
 		// Insert first so concurrent callbacks also serialize when no grant exists yet.
 		if refreshGrantID == nil {
 			result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(t)
@@ -314,13 +330,16 @@ func (c *Client) saveMCPOAuthToken(ctx context.Context, userID, mcpID, url, oaut
 
 		var current types.MCPOAuthToken
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Select("URL", "AuthURL", "TokenURL", "Scopes", "GrantID", "OAuthAuthRequestID", "UpstreamChallenge", "CatalogEntryName", "CatalogCredentialGeneration").
+			Select("URL", "TunnelName", "AuthURL", "TokenURL", "Scopes", "GrantID", "OAuthAuthRequestID", "UpstreamChallenge", "CatalogEntryName", "CatalogCredentialGeneration", "AuthorizedBy", "AuthorizedAt", "InvalidatedAt", "InvalidReason").
 			Where("user_id = ? AND mcp_id = ?", userID, mcpID).Take(&current).Error; err != nil {
+			if refreshGrantID != nil && errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: it was revoked", ErrMCPOAuthGrantChanged)
+			}
 			return err
 		}
 
 		// A callback or refresh started before another grant must not erase its permissions.
-		if current.URL == url && current.AuthURL == oauthConf.Endpoint.AuthURL && current.TokenURL == oauthConf.Endpoint.TokenURL {
+		if current.URL == url && types.GrantRouteMatches(current.TunnelName, tunnelName) && current.AuthURL == oauthConf.Endpoint.AuthURL && current.TokenURL == oauthConf.Endpoint.TokenURL {
 			for scope := range strings.FieldsSeq(current.Scopes) {
 				if !slices.Contains(oauthConf.Scopes, scope) {
 					return fmt.Errorf("upstream OAuth permissions changed; start a new authorization")
@@ -329,8 +348,12 @@ func (c *Client) saveMCPOAuthToken(ctx context.Context, userID, mcpID, url, oaut
 		}
 
 		if refreshGrantID != nil {
-			if current.GrantID != *refreshGrantID || current.URL != url {
-				return fmt.Errorf("upstream OAuth grant changed during refresh")
+			if current.GrantID != *refreshGrantID || current.URL != url || !types.GrantRouteMatches(current.TunnelName, tunnelName) {
+				return fmt.Errorf("%w: it was authorized again", ErrMCPOAuthGrantChanged)
+			}
+			// A grant marked invalid stays invalid until it is authorized again; a refresh never revives it.
+			if current.InvalidatedAt != nil {
+				return fmt.Errorf("%w: it is invalid", ErrMCPOAuthGrantChanged)
 			}
 
 			t.GrantID = current.GrantID
@@ -339,6 +362,8 @@ func (c *Client) saveMCPOAuthToken(ctx context.Context, userID, mcpID, url, oaut
 			// A refresh keeps the grant's catalog binding; only an authorization callback rebinds it.
 			t.CatalogEntryName = current.CatalogEntryName
 			t.CatalogCredentialGeneration = current.CatalogCredentialGeneration
+			t.AuthorizedBy = current.AuthorizedBy
+			t.AuthorizedAt = current.AuthorizedAt
 		}
 
 		return tx.Save(t).Error
@@ -476,7 +501,8 @@ func (c *Client) DeleteMCPOAuthTokenForAllUsers(ctx context.Context, mcpID strin
 }
 
 func (c *Client) triggerMCPOAuthTokenChange(ctx context.Context, mcpID string) error {
-	if mcpID == "" || c.mcpOAuthTokenTrigger == nil {
+	// A vMCP preconfigured OAuth grant's MCPID is "<vmcpID>/<componentID>", which names no MCPServer.
+	if mcpID == "" || strings.Contains(mcpID, "/") || c.mcpOAuthTokenTrigger == nil {
 		return nil
 	}
 	return c.mcpOAuthTokenTrigger(ctx, mcpID)
@@ -850,7 +876,7 @@ func (c *Client) CommitMCPOAuthPendingStateToken(ctx context.Context, pending *t
 		_ = c.DeleteMCPOAuthPendingState(ctx, pending.HashedState)
 		return nil
 	}
-	if err := c.ReplaceMCPOAuthTokenWithCatalogCredentialGenerationFence(ctx, pending.UserID, pending.MCPID, pending.URL, oauthAuthRequestID, entryName, pending.CatalogCredentialGeneration, oauthConf, token, pending.UpstreamChallenge); err != nil {
+	if err := c.ReplaceMCPOAuthTokenWithCatalogCredentialGenerationFence(ctx, pending.UserID, pending.MCPID, pending.URL, pending.TunnelName, oauthAuthRequestID, entryName, pending.CatalogCredentialGeneration, oauthConf, token, pending.UpstreamChallenge); err != nil {
 		c.deleteChangedMCPOAuthPendingState(ctx, pending.HashedState, err)
 		return err
 	}
@@ -880,7 +906,7 @@ func (c *Client) replaceDynamicCatalogOAuthToken(ctx context.Context, pending *t
 	if err != nil || (entry.Spec.Manifest.RemoteConfig != nil && entry.Spec.Manifest.RemoteConfig.StaticOAuthRequired) {
 		return ErrMCPOAuthCatalogCredentialChanged
 	}
-	return c.ReplaceMCPOAuthToken(ctx, pending.UserID, pending.MCPID, pending.URL, oauthAuthRequestID, oauthConf, token, pending.UpstreamChallenge)
+	return c.ReplaceMCPOAuthToken(ctx, pending.UserID, pending.MCPID, pending.URL, pending.TunnelName, oauthAuthRequestID, oauthConf, token, pending.UpstreamChallenge)
 }
 
 func (c *Client) deleteChangedMCPOAuthPendingState(ctx context.Context, hashedState string, err error) {

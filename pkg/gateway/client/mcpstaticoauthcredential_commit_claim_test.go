@@ -175,7 +175,7 @@ func TestCommitMCPStaticOAuthCredentialConsumesProofBeforeAtomicMutation(t *test
 		}
 		execStaticOAuthSQL(t, c, `DROP TRIGGER fail_static_token_delete`)
 		requireActiveStaticOAuthCredential(t, c)
-		if _, err := c.GetMCPOAuthToken(t.Context(), leaseTestUser, staticOAuthCommitInstance, staticOAuthTestURL); err != nil {
+		if _, err := c.GetMCPOAuthToken(t.Context(), leaseTestUser, staticOAuthCommitInstance, staticOAuthTestURL, ""); err != nil {
 			t.Fatalf("active grant was deleted despite rollback: %v", err)
 		}
 		if err := c.commitMCPStaticOAuthCredential(t.Context(), proof, leaseTestUser, leaseTestEntry, staticOAuthTestURL, conf.ClientID, conf.ClientSecret, true, staticOAuthCommitInstance); !errors.Is(err, ErrMCPStaticOAuthTestInvalid) {
@@ -256,7 +256,7 @@ func TestDeleteMCPStaticOAuthCredentialGenerationRejectsStaleClear(t *testing.T)
 	if secrets := revealStaticOAuthTestCredential(t, c); secrets["GENERATION"] != "generation-2" {
 		t.Fatalf("stale clear changed the current credential: %#v", secrets)
 	}
-	if _, err := c.GetMCPOAuthToken(t.Context(), leaseTestUser, staticOAuthCommitInstance, staticOAuthTestURL); err != nil {
+	if _, err := c.GetMCPOAuthToken(t.Context(), leaseTestUser, staticOAuthCommitInstance, staticOAuthTestURL, ""); err != nil {
 		t.Fatalf("stale clear removed the current grant: %v", err)
 	}
 }

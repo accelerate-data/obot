@@ -68,7 +68,7 @@ func requireLeaseClaimCallbackResult(t *testing.T, gateway *gatewayclient.Client
 	if result.Proof != "" {
 		t.Fatalf("failed callback minted a save proof: %+v", result)
 	}
-	if _, err := gateway.GetMCPOAuthToken(t.Context(), "user-1", "entry-1", provider.URL+"/mcp"); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if _, err := gateway.GetMCPOAuthToken(t.Context(), "user-1", "entry-1", provider.URL+"/mcp", ""); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("static OAuth callback persisted a user token: %v", err)
 	}
 }

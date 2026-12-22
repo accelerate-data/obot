@@ -26,9 +26,11 @@ on:
 
 jobs:
   build:
+    if: github.repository == 'obot-platform/obot'
     runs-on: depot-ubuntu-22.04
     outputs:
       image-digest: ${{ steps.build-and-push.outputs.digest }}
+      system-mcp-catalog-ref: ${{ steps.system-mcp-catalog.outputs.ref }}
 
     steps:
       - name: Checkout code
@@ -41,6 +43,14 @@ jobs:
           # Without the full history, branch builds generate versions like v0.0.0-<ts>-<rev>,
           # which can cause false positives in vulnerability scans.
           fetch-depth: ${{ case(github.ref_type == 'tag', 1, 0) }}
+
+      # Build every platform from one commit of the system MCP catalog, which the release's image list also reads.
+      - name: Resolve the system MCP catalog commit
+        id: system-mcp-catalog
+        run: |
+          ref="$(git ls-remote https://github.com/obot-platform/system-mcp-catalog refs/heads/v2-schema | cut -f1)"
+          test -n "${ref}"
+          echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
 
       - name: Setup Depot
         uses: depot/setup-action@v1
@@ -93,6 +103,7 @@ jobs:
             ENCRYPTION_BINS_IMAGE=${{ env.ENCRYPTION_BINS_IMAGE }}:${{ env.PROVIDER_IMAGE_TAG }}
             ENTERPRISE_PROVIDERS_IMAGE=${{ env.PROVIDERS_IMAGE }}:${{ env.PROVIDER_IMAGE_TAG }}
             MODEL_DATA_URL=https://upgrade-server.obot.ai/v1/model-data
+            SYSTEM_MCP_CATALOG_REF=${{ steps.system-mcp-catalog.outputs.ref }}
 
       # Publishing disabled: nothing is pushed, so the image cannot be signed,
       # tagged, or scanned from the registry. These steps are kept (guarded off)

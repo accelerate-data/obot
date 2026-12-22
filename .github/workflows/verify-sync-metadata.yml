@@ -28,6 +28,7 @@ env:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    if: github.repository == 'accelerate-data/obot'
 
     steps:
       - name: Checkout

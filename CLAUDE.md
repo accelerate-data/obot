@@ -75,11 +75,13 @@ make serve-docs       # Start local docs server
 ```
 When reviewing changes under docs/, read and follow docs/REVIEW.md. These rules apply only to documentation changes.
 
-## Design Proposals and Architecture Decisions
+## Design and Architecture Decisions
 
-- Design significant or architecturally important changes first in the [Obot Design Proposals repository](https://github.com/obot-platform/obot-design-proposals). A merged ODP is the signal that implementation may proceed.
-- When an implementation introduces a meaningful architectural decision, include an ADR in the implementation pull request and follow the [`adr/README.md`](adr/README.md) guidance. The ADR records the decision that shipped and links to its related issues and ODP when applicable.
-- If implementation differs materially from the accepted ODP, resolve the change through a follow-up ODP rather than documenting the surprise only in the ADR.
+Follow [`adr/README.md`](adr/README.md). Do not open new proposals in the retired `obot-design-proposals` repository.
+
+- Design significant or architecturally important changes first: open a pull request that adds only an ADR with status `Proposed`. A merged `Proposed` ADR is the signal that implementation may proceed. The implementation pull request sets it to `Accepted` and updates it to match what shipped.
+- If implementation must differ materially from a merged `Proposed` ADR, stop and revise that ADR in its own pull request for review rather than documenting the change only in the implementation pull request.
+- Smaller decisions worth recording do not need a separate design review. Agree on the decision with the developer during implementation and include the ADR, with status `Accepted`, in the implementation pull request.
 
 ## Pull Requests and Issues
 
@@ -116,36 +118,20 @@ When reviewing changes under docs/, read and follow docs/REVIEW.md. These rules 
 - `/tools` - Development scripts (`dev.sh`, `devmode-kubeconfig`)
 - `/chart` - Helm chart for Kubernetes deployment
 
-### MCP Server Types and Runtimes
+### MCP Servers and vMCPs
 
 External user connections must go through a virtual MCP server (vMCP). Direct user connections to individual MCP servers are not supported. Internal vMCP-to-component connections are implementation details, not a standalone user connection or login flow.
 
-**Server Types:**
-- **Single-user**: No multitenancy - Obot deploys an instance per user. Stored as `MCPServerCatalogEntry` with runtime `npx`, `uvx`, or `containerized`
-- **Multi-user**: Supports multitenancy - one instance for all users. Stored as `MCPServer`
-- **Remote**: Runs outside Obot. Stored as `MCPServerCatalogEntry` with runtime `remote`
-- **Composite**: Points to tools from multiple other servers. Stored as `MCPServerCatalogEntry` with runtime `composite`
-
-**Runtimes:**
-- `npx`: NPM package (STDIO transport only)
-- `uvx`: PyPI package (STDIO transport only)
-- `containerized`: Docker container image (HTTP transport)
-- `remote`: Hosted MCP server elsewhere (HTTP transport)
-- `composite`: Pointer to tools from multiple servers
-
-**Key Concepts:**
-- `MCPServerCatalogEntry` - Server template/configuration that can be instantiated
-- `MCPServer` - Fully configured and running server
-- `MCPServerInstance` - Individual user's connection to a multi-user server (for auditing)
+- vMCP - the only resource that exposes newly created MCP endpoints. It holds one or more catalog components, each with a snapshot of its catalog entry (see `adr/2026-09-01-virtual-mcps.md`).
+- `MCPServerCatalogEntry` - Server template. Runtimes are defined in `apiclient/types/mcpserver.go`.
+- `MCPServer` - A running backing server. A component's server is either shared and owned by the vMCP, or dedicated to one user and owned by that user's `vMCPInstance`.
+- `MCPServerInstance` - A user's connection to a shared backing server, owned by the user's `vMCPInstance`.
+- Standalone single-user and multi-user servers, composite servers (runtime `composite`), and `serverUserType` remain only for migration compatibility.
 - All admin-configured servers belong to the `default` MCPCatalog
 
 ### MCP Registry API
 
 Obot serves the MCP Registry API (open standard) at `/v0.1` routes.
-
-### Obot Chat
-
-Users create Projects (configurations of MCP servers) and can add any MCPServers/MCPServerCatalogEntries they have access to. Each project supports multiple chat threads.
 
 ### Power User Workspaces
 
@@ -153,7 +139,11 @@ Users with Power User role (or higher) have their own PowerUserWorkspace for cre
 
 ### API Structure
 
-REST API handlers are in `/pkg/api/handlers/`. Each handler file corresponds to a resource type (agents, assistants, threads, credentials, etc.). The API server runs on port 8080 by default.
+REST API handlers are in `/pkg/api/handlers/`, mostly one file per resource type (for example `vmcp.go`, `mcpcatalogs.go`, `skills.go`). Routes are registered in `pkg/api/router/router.go`. The API server runs on port 8080 by default.
+
+## Generated Go Code
+
+Do not edit generated Go files by hand, such as `zz_generated.*.go` and `pkg/storage/openapi/generated/openapi_generated.go`. After changing the types they are generated from (for example, in `pkg/storage/apis/obot.obot.ai/v1/` or `apiclient/types/`), run `go generate` from the repository root (or `make generate`) to regenerate them.
 
 ## Go Testing Conventions
 
@@ -161,7 +151,7 @@ REST API handlers are in `/pkg/api/handlers/`. Each handler file corresponds to 
 
 ## Go Linting Configuration
 
-Uses golangci-lint (version pinned by `GOLANGCI_LINT_VERSION` in the Makefile) with these linters enabled: errcheck, govet, ineffassign, revive, staticcheck, thelper, unused, whitespace. Formatters: goimports.
+Uses golangci-lint (version pinned by `GOLANGCI_LINT_VERSION` in the Makefile). The enabled linters and formatters are listed in `.golangci.yaml`.
 
 ## Module Structure
 

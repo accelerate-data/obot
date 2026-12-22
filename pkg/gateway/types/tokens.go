@@ -61,9 +61,14 @@ type MCPOAuthToken struct {
 	RedirectURL  string
 	Scopes       string
 
-	MCPID                       string `gorm:"primaryKey"`
-	UserID                      string `gorm:"primaryKey"`
-	URL                         string
+	MCPID  string `gorm:"primaryKey"`
+	UserID string `gorm:"primaryKey"`
+	URL    string
+	// TunnelName is the MCPTunnel the grant was obtained through, or empty for a direct connection. It is nil for a
+	// grant stored before the route was recorded, whose route is unknown (GrantRouteMatches). A grant is used only
+	// through the route it was obtained on, so a server whose tunnel changes, or a callback that completes after the
+	// change, never reuses it on the new route.
+	TunnelName                  *string
 	CatalogEntryName            string `gorm:"index:idx_mcp_oauth_token_catalog_entry"`
 	CatalogCredentialGeneration string
 	OAuthAuthRequestID          string `gorm:"index"`
@@ -75,6 +80,17 @@ type MCPOAuthToken struct {
 	Expiry                      time.Time
 	ExpiresIn                   int64
 
+	// AuthorizedBy and AuthorizedAt record who authorized a vMCP's preconfigured OAuth grant (UserID is a
+	// principal.PreconfiguredOAuthOwner), and when: the encoded principal of the administrator. They are empty for
+	// everyone else's tokens, and a refresh keeps them.
+	AuthorizedBy string
+	AuthorizedAt *time.Time
+	// InvalidatedAt and InvalidReason record that a vMCP's preconfigured OAuth grant stopped working, such as when its
+	// refresh token was refused (invalid_grant). Everyone who uses the grant is refused until an administrator
+	// authorizes it again, which replaces the row and clears them. They never carry a token.
+	InvalidatedAt *time.Time
+	InvalidReason string
+
 	Encrypted bool
 }
 
@@ -83,6 +99,30 @@ type MCPOAuthToken struct {
 type MCPOAuthRevokedConnection struct {
 	UserID string `gorm:"primaryKey"`
 	MCPID  string `gorm:"primaryKey"`
+}
+
+// MCPOAuthGrantMetadata is what is known about a stored MCP OAuth token without its secrets: none of its tokens or
+// client credentials. It is read for vMCPs' preconfigured OAuth grants, to select one for a connection and to report
+// its state.
+type MCPOAuthGrantMetadata struct {
+	MCPID  string
+	UserID string
+	URL    string
+	// TunnelName is the route the grant was obtained through (MCPOAuthToken.TunnelName). A grant counts only on that
+	// route (GrantRouteMatches).
+	TunnelName    *string
+	GrantID       string
+	Scopes        string
+	AuthorizedBy  string
+	AuthorizedAt  *time.Time
+	InvalidatedAt *time.Time
+	InvalidReason string
+}
+
+// MCPOAuthTokenKey identifies one stored MCP OAuth token.
+type MCPOAuthTokenKey struct {
+	UserID string
+	MCPID  string
 }
 
 type MCPOAuthPendingState struct {
@@ -128,6 +168,19 @@ type MCPOAuthPendingState struct {
 	// ClaimedAt is nil until a callback claims the row for exchange. A claim is
 	// terminal: the row can never be claimed again, whatever the outcome.
 	ClaimedAt *time.Time
+
+	// GrantInitiatorUserID and GrantDefinitionHash bind the pending authorization of a vMCP's preconfigured OAuth grant
+	// (UserID is a principal.PreconfiguredOAuthOwner): the callback is accepted only from the administrator who started
+	// it, and only while the component still has the definition it was started for. Both are empty for every other
+	// authorization, except that GrantInitiatorUserID also binds that of a user's upstream account through an agent.
+	GrantInitiatorUserID string
+	GrantDefinitionHash  string
+
+	// ReturnPath binds the pending authorization of a user's upstream account through an agent (UserID is a
+	// principal.DelegatedOwner) with GrantInitiatorUserID: the callback is accepted only from that user, the pair's own,
+	// and sends their browser back to ReturnPath, the path of the Obot page that started it. It is empty for every
+	// other authorization.
+	ReturnPath string
 }
 
 // MCPOAuthChallenge is a short-lived, single-transaction handoff, never a grant.
@@ -149,4 +202,12 @@ type MCPOAuthAttemptBudget struct {
 	ID        string    `gorm:"primaryKey"`
 	ExpiresAt time.Time `gorm:"index"`
 	Starts    int
+}
+
+// GrantRouteMatches reports whether a grant stored with the route stored (MCPOAuthToken.TunnelName) may be used through
+// tunnelName, empty for a direct connection. A grant stored before routes were recorded has no route (nil) and is used
+// through the server's current route, as it was before the upgrade; saving it again, such as on refresh, records that
+// route. Treating it as direct instead would refuse every such grant on a server already reached through a tunnel.
+func GrantRouteMatches(stored *string, tunnelName string) bool {
+	return stored == nil || *stored == tunnelName
 }

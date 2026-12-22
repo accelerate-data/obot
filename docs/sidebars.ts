@@ -78,6 +78,16 @@ const sidebars = {
 				},
 				{
 					"type": "doc",
+					"id": "mcp-gateway/agent-setup",
+					"label": "Set up vMCPs for agents"
+				},
+				{
+					"type": "doc",
+					"id": "mcp-gateway/obot-admin",
+					"label": "Obot Admin MCP server"
+				},
+				{
+					"type": "doc",
 					"id": "mcp-gateway/register-remote",
 					"label": "Add remote MCP servers"
 				},
@@ -205,6 +215,11 @@ const sidebars = {
 					"type": "doc",
 					"id": "configuration/mcp-server-gitops",
 					"label": "Git Catalogs"
+				},
+				{
+					"type": "doc",
+					"id": "configuration/gitops-agent-workflow",
+					"label": "Author Git catalogs with an agent"
 				}
 			]
 		},
@@ -235,6 +250,11 @@ const sidebars = {
 					"type": "doc",
 					"id": "device-management/enforcement",
 					"label": "Policy enforcement"
+				},
+				{
+					"type": "doc",
+					"id": "device-management/claude-code",
+					"label": "Claude Code reference deployment"
 				}
 			]
 		},
@@ -271,6 +291,21 @@ const sidebars = {
 				},
 				{
 					"type": "doc",
+					"id": "security/support-recovery",
+					"label": "Support recovery links"
+				},
+				{
+					"type": "doc",
+					"id": "security/agent-identities",
+					"label": "Agent identities"
+				},
+				{
+					"type": "doc",
+					"id": "security/agents-on-behalf-of-users",
+					"label": "Agents acting for users"
+				},
+				{
+					"type": "doc",
 					"id": "security/policy-coverage",
 					"label": "Roles and access policies"
 				},
@@ -293,6 +328,11 @@ const sidebars = {
 					"type": "doc",
 					"id": "security/audit-data",
 					"label": "Audit data and retention"
+				},
+				{
+					"type": "doc",
+					"id": "configuration/product-analytics",
+					"label": "Product analytics"
 				}
 			]
 		},
@@ -473,6 +513,11 @@ const sidebars = {
 					"type": "doc",
 					"id": "reference/cli-api",
 					"label": "CLI and APIs"
+				},
+				{
+					"type": "doc",
+					"id": "reference/agent-identities",
+					"label": "Agent identities"
 				},
 				{
 					"type": "doc",

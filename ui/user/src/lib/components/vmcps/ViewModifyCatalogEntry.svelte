@@ -4,6 +4,7 @@
 	import McpDeprecatedNotice from '$lib/components/mcp/McpDeprecatedNotice.svelte';
 	import McpDetachedNotice from '$lib/components/mcp/McpDetachedNotice.svelte';
 	import McpServerActions from '$lib/components/mcp/McpServerActions.svelte';
+	import McpServerTools from '$lib/components/mcp/McpServerTools.svelte';
 	import SelectServerType from '$lib/components/mcp/SelectServerType.svelte';
 	import { DEFAULT_MCP_CATALOG_ID } from '$lib/constants';
 	import { m } from '$lib/i18n';
@@ -15,7 +16,7 @@
 		getMcpValueLabel
 	} from '$lib/services/user/mcp';
 	import { mcpServerNeedsStaticOAuthConfiguration } from '$lib/services/vmcps/utils';
-	import { errors, mcpServersAndEntries, profile, responsive } from '$lib/stores';
+	import { notifications, mcpServersAndEntries, profile, responsive } from '$lib/stores';
 	import { Plus } from '@lucide/svelte';
 	import { twMerge } from 'tailwind-merge';
 
@@ -182,7 +183,7 @@
 			await mcpServersAndEntries.refreshAll();
 			await onCreated?.(createdEntry);
 		} catch {
-			errors.append(m.vmcps_entry_created_not_opened());
+			notifications.add(m.vmcps_entry_created_not_opened());
 			close();
 		}
 	}
@@ -223,6 +224,7 @@
 					sourceURL={catalogEntry.sourceURL}
 					variant="notification"
 					onAcceptOwnership={isAdminReadonly ? undefined : acceptOwnership}
+					tunnelRequired={catalogEntry.manifest.remoteConfig?.tunnelRequired}
 				/>
 			{/if}
 			{#if creating}
@@ -239,6 +241,9 @@
 						isDialogView
 					/>
 				{/if}
+			{:else if catalogEntry?.manifest.runtime === 'builtin'}
+				<p>{catalogEntry.manifest.shortDescription}</p>
+				<McpServerTools entry={catalogEntry} previewOnly />
 			{:else if catalogEntry}
 				<McpServerEntryForm
 					hideTitleBarAction

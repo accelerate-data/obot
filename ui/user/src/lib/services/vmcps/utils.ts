@@ -88,6 +88,23 @@ export function vmcpNeedsUpdate(vmcp: VMCP) {
 	return vmcp.status?.components?.some((component) => component.needsUpdate) ?? false;
 }
 
+// Whether a component's catalog entry is missing, so the vMCP refuses connections.
+export function vmcpHasMissingCatalogEntry(vmcp: VMCP): boolean {
+	return vmcp.status?.components?.some((component) => component.sourceMissing) ?? false;
+}
+
+// Whether a component is behind its catalog entry, or its entry is missing, which only catalog
+// sync can resolve for a catalog-synced vMCP. A component whose connections only hold older
+// snapshots is current, and updating the vMCP releases those.
+export function vmcpNeedsCatalogSync(vmcp: VMCP): boolean {
+	return (
+		vmcp.status?.components?.some(
+			(component) =>
+				component.sourceMissing || (component.needsUpdate && !component.connectionSnapshot)
+		) ?? false
+	);
+}
+
 export function mcpServerNeedsStaticOAuthConfiguration(entry: MCPCatalogEntry): boolean {
 	return Boolean(
 		entry.manifest.runtime === 'remote' &&
@@ -117,11 +134,62 @@ export function vmcpNeedsAdminConfiguration(vmcp: VMCP): boolean {
 	);
 }
 
+export const VMCP_COMPONENT_URL_KEY = '__url';
+
+/**
+ * A remote component constrained to a hostname, with no fixed URL, needs each connection
+ * to supply its URL. The backend adds this as a required, user-allowed `__url` value per
+ * connection (ComponentsForInstance in pkg/vmcp/legacy.go), but vMCP responses carry the
+ * components without it, so add it here wherever the user's connection is configured.
+ */
+export function vmcpComponentForConnection(component: VMCPComponent): VMCPComponent {
+	const manifest = component.catalogEntry?.manifest;
+	const remote = manifest?.remoteConfig;
+	if (!manifest || !remote || remote.fixedURL || !remote.hostname) return component;
+
+	const config = manifest.config ?? [];
+	const configuration = component.configuration ?? [];
+	const urlField: MCPConfig = {
+		key: VMCP_COMPONENT_URL_KEY,
+		name: m.vmcps_server_url(),
+		description: m.vmcps_url_must_have_hostname({ hostname: remote.hostname }),
+		usage: 'interpolated',
+		required: true,
+		sensitive: false,
+		value: ''
+	};
+	return {
+		...component,
+		catalogEntry: {
+			...component.catalogEntry,
+			manifest: {
+				...manifest,
+				config: config.some((field) => field.key === VMCP_COMPONENT_URL_KEY)
+					? config
+					: [...config, urlField]
+			}
+		},
+		configuration: configuration.some((policy) => policy.key === VMCP_COMPONENT_URL_KEY)
+			? configuration
+			: [...configuration, { key: VMCP_COMPONENT_URL_KEY, policy: 'userAllowed' }]
+	};
+}
+
+/** The vMCP's components with every value the user's connection must supply. */
+export function vmcpComponentsForConnection(vmcp: VMCP): VMCPComponent[] {
+	const urlComponents = vmcp.connectionURLComponents;
+	// The backend lists the components that need a URL from the user's effective snapshots: a
+	// migrated connection may retain a fixed URL, and components it disabled are omitted.
+	return (vmcp.components ?? []).map((component) =>
+		!urlComponents || (component.id && urlComponents.includes(component.id))
+			? vmcpComponentForConnection(component)
+			: component
+	);
+}
+
 export function vmcpHasUserAllowedConfiguration(vmcp: VMCP) {
-	return Boolean(
-		vmcp.components?.some((component) =>
-			component.configuration?.some((field) => field.policy === 'userAllowed')
-		)
+	return vmcpComponentsForConnection(vmcp).some((component) =>
+		component.configuration?.some((field) => field.policy === 'userAllowed')
 	);
 }
 
@@ -275,9 +343,33 @@ export function vmcpComponentDiffServers(
 		} as MCPCatalogServer,
 		toServer: {
 			...updatedEntry,
-			manifest: stripInformationalManifestFields(updatedEntry.manifest)
+			manifest: stripInformationalManifestFields(
+				withUpdateTunnel(updatedEntry.manifest, status?.updateTunnelName)
+			)
 		}
 	};
+}
+
+// A tunnel assigned to a Git-synced entry is not part of the entry's manifest, so the
+// update's side of the diff takes the tunnel the update would deploy from the status.
+function withUpdateTunnel<T extends { remoteConfig?: { tunnelName?: string } }>(
+	manifest: T,
+	tunnelName: string | undefined
+): T {
+	if (tunnelName === undefined || !manifest.remoteConfig) return manifest;
+	const remoteConfig = { ...manifest.remoteConfig };
+	if (tunnelName) {
+		remoteConfig.tunnelName = tunnelName;
+	} else {
+		delete remoteConfig.tunnelName;
+	}
+	return { ...manifest, remoteConfig };
+}
+
+export function vmcpTunnelAssignmentErrors(vmcp: VMCP): { name: string; error: string }[] {
+	return (vmcp.status?.components ?? []).flatMap((status) =>
+		status.tunnelAssignmentError ? [{ name: status.name, error: status.tunnelAssignmentError }] : []
+	);
 }
 
 // Snapshots never store tool previews, and neither previews nor informational
@@ -342,6 +434,11 @@ export function hasVMcpComponentConfiguration(entry: {
 	return editable || entry.manifest.runtime !== 'remote';
 }
 
+export function hasSensitiveCatalogValue(field: MCPConfig): boolean {
+	// Current catalog entries expose the static marker, while legacy snapshots can carry a redacted value.
+	return field.sensitive && Boolean(field.static || field.value);
+}
+
 export function catalogConfigurationFields(entry: {
 	manifest: MCPCatalogEntry['manifest'];
 }): MCPConfig[] {
@@ -370,6 +467,15 @@ export function catalogConfigurationFields(entry: {
 
 export function vmcpComponentId(component: VMCPComponent) {
 	return component.id || component.mcpServerCatalogEntryID || '';
+}
+
+// vmcpComponentName names a component of a vMCP by its ID, as the vMCP editor shows it. A component
+// the vMCP does not have, or a vMCP not known, leaves the ID.
+export function vmcpComponentName(vmcp: VMCP | undefined, componentID: string): string {
+	const component = vmcp?.components?.find(
+		(candidate) => vmcpComponentId(candidate) === componentID
+	);
+	return component?.name || component?.catalogEntry?.manifest?.name || componentID;
 }
 
 export function vmcpInstancePath(vmcpID: string, instanceID: string) {
@@ -802,10 +908,13 @@ export function buildWirePath(from: Point, to: Point, phase = 0) {
 	return points.join(' ');
 }
 
-export function resolveVMcpComponents(vmcp: Pick<VMCP, 'components'>): VMcpComponentView[] {
+export function resolveVMcpComponents(
+	vmcp: Pick<VMCP, 'components'> & Partial<Pick<VMCP, 'status'>>
+): VMcpComponentView[] {
 	return (vmcp.components ?? []).map((component, index) => {
 		const manifest = component.catalogEntry?.manifest;
 		const id = vmcpComponentId(component) || `component-${index}`;
+		const status = vmcp.status?.components?.find((status) => status.name === component.name);
 		return {
 			key: id,
 			name: component.name || manifest?.name || id || m.vmcps_unknown_server(),
@@ -813,7 +922,8 @@ export function resolveVMcpComponents(vmcp: Pick<VMCP, 'components'>): VMcpCompo
 			description: manifest?.shortDescription || manifest?.description,
 			id,
 			toolOverrides: component.toolOverrides,
-			toolPreview: manifest?.toolPreview
+			toolPreview: manifest?.toolPreview,
+			tunnelAssignmentError: status?.tunnelAssignmentError
 		};
 	});
 }

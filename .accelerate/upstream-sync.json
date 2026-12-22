@@ -1,9 +1,9 @@
 {
   "upstreamRepo": "https://github.com/obot-platform/obot.git",
   "upstreamBranch": "main",
-  "upstreamHeadSha": "19d7b41ef85b2ab67bd85e997ac14436e7818896",
-  "mergeBaseSha": "5c36744758a4f396223efeaa67b2377b23cd6bff",
-  "upstreamObotVersion": "v0.28.2",
-  "syncBranch": "feature/vd-8495-sync-the-obot-fork-to-upstream-v0282-and",
-  "syncTimestamp": "2026-11-30T00:00:00Z"
+  "upstreamHeadSha": "2b9c255a0c5f361547f412832f12fbb9f670277e",
+  "mergeBaseSha": "19d7b41ef85b2ab67bd85e997ac14436e7818896",
+  "upstreamObotVersion": "v0.30.0",
+  "syncBranch": "sync/upstream-20261222-2b9c255",
+  "syncTimestamp": "2026-12-22T03:26:43Z"
 }

@@ -16,9 +16,10 @@ export const UNAUTHORIZED_PATHS = new Set([
 	// The local auth provider's login form: anonymous by definition, so a 401 from the layout's
 	// profile fetch must not bounce the user back to the provider list.
 	'/login/local',
-	// Activation carries its setup token in the URL fragment, so redirecting an anonymous visitor
-	// away would discard the only browser-side copy of it.
+	// Activation and Recovery links carry tokens as a URL fragment, so redirecting an anonymous
+	// visitor away would discard the only browser-side copy of them.
 	'/activate',
+	'/recover',
 	// The login page of an identity provider's SCIM provisioning app, which explains to anyone who
 	// opens the app that it does not sign them in. Okta and OneLogin require a separate app just to
 	// act as a SCIM provisioning container, and it needs a login URL (Okta) or SAML URLs (OneLogin),
@@ -77,6 +78,12 @@ export const LOCAL_AUTH_MIN_PASSWORD_LENGTH = 12;
  * recognized by this, not by username, because any user can rename themself to "bootstrap".
  */
 export const BOOTSTRAP_AUTH_PROVIDER = 'bootstrap';
+
+/**
+ * The auth provider name the server reports (`currentAuthProvider`) for a support recovery session and, in user
+ * lists, for a support recovery user.
+ */
+export const RECOVERY_AUTH_PROVIDER = 'obot-recovery';
 
 export const ADMIN_SESSION_STORAGE = {
 	LAST_VISITED_MCP_SERVER: 'last-visited-mcp-server'
@@ -460,3 +467,15 @@ export const MCP_FILTERS_FIELD_IDS = {
 };
 
 export const COMMUNITY_SIGNUP_BANNER_COPY = m.core_community_signup_banner();
+
+export const FORM_PARENT_ROUTES = {
+	entries: '/mcp-servers?view=entries',
+	filters: '/mcp-servers?view=filters',
+	tunnels: '/mcp-servers?view=tunnels',
+	mcpAccessPolicies: '/mcp-servers?view=access-policies',
+	skillAccessPolicies: '/skills?view=access-policies',
+	profiles: '/models?view=profiles',
+	routing: '/models?view=routing',
+	guardrails: '/models?view=guardrails',
+	apiKeys: '/identity-access?view=api-keys'
+} as const;

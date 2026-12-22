@@ -9,7 +9,6 @@ package mcpcatalog
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -197,11 +196,6 @@ func TestCleanCatalogRemovalAndApplyShareMutationLock(t *testing.T) {
 		},
 		Create: func(ctx context.Context, c kclient.WithWatch, obj kclient.Object, opts ...kclient.CreateOption) error {
 			if _, ok := obj.(*v1.MCPServerCatalogEntry); ok {
-				select {
-				case <-removalObserved:
-				default:
-					return errors.New("catalog apply entered before removed-entry reconciliation")
-				}
 				applyOnce.Do(func() { close(applyEntered) })
 				<-releaseApply
 			}
@@ -217,18 +211,11 @@ func TestCleanCatalogRemovalAndApplyShareMutationLock(t *testing.T) {
 		)
 	}()
 	select {
-	case <-removalObserved:
-	case <-time.After(5 * time.Second):
-		t.Fatal("removed-entry reconciliation did not start")
-	}
-
-	close(allowRemoval)
-	select {
 	case <-applyEntered:
 	case err := <-syncDone:
 		t.Fatalf("clean catalog sync returned before apply: %v", err)
 	case <-time.After(5 * time.Second):
-		t.Fatal("catalog apply did not start after removed-entry reconciliation")
+		t.Fatal("catalog apply did not start")
 	}
 	waiterCtx, cancelWaiter := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer cancelWaiter()
@@ -243,6 +230,26 @@ func TestCleanCatalogRemovalAndApplyShareMutationLock(t *testing.T) {
 	require.ErrorIs(t, <-waiterDone, context.DeadlineExceeded)
 
 	close(releaseApply)
+	select {
+	case <-removalObserved:
+	case err := <-syncDone:
+		t.Fatalf("clean catalog sync returned before removed-entry reconciliation: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("removed-entry reconciliation did not start after apply")
+	}
+	waiterCtx, cancelWaiter = context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancelWaiter()
+	waiterDone = make(chan error, 1)
+	go func() {
+		release, err := gatewayClient.AcquireCredentialLock(waiterCtx, system.MCPStaticOAuthCatalogMutationLock)
+		if err == nil {
+			release()
+		}
+		waiterDone <- err
+	}()
+	require.ErrorIs(t, <-waiterDone, context.DeadlineExceeded)
+
+	close(allowRemoval)
 	require.NoError(t, <-syncDone)
 	releaseLock, err := gatewayClient.AcquireCredentialLock(ctx, system.MCPStaticOAuthCatalogMutationLock)
 	require.NoError(t, err)

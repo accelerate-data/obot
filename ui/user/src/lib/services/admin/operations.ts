@@ -30,10 +30,12 @@ import type {
 	K8sServerDetail,
 	MCPAllowedSecretBindingTarget,
 	MCPSubField,
+	OAuthMetadata,
 	Skill,
 	VMCPInstance
 } from '../user/types';
 import type {
+	CatalogEntryTunnelAssignment,
 	MCPCatalog,
 	MCPCatalogEntry,
 	MCPCatalogEntryServerManifest,
@@ -117,6 +119,7 @@ import type {
 	DeviceClientListFilters,
 	OAuthDebuggerAuthorizationURL,
 	OAuthDebuggerAuthorizationURLRequest,
+	OAuthDebuggerEntryConfig,
 	OAuthDebuggerRegisterClientResponse,
 	OAuthDebuggerTokenRequest,
 	OAuthToken,
@@ -143,7 +146,8 @@ import type {
 	MDMEnrollmentKey,
 	MDMEnrollmentKeyCreateResponse,
 	LocalAuthUser,
-	ProductTelemetryConsent
+	ProductTelemetryConsent,
+	RecoveryNotice
 } from './types';
 
 type ItemsResponse<T> = { items: T[] | null };
@@ -366,6 +370,14 @@ export async function configureAuthProvider(
 	opts?: { fetch?: Fetcher; dontLogErrors?: boolean }
 ): Promise<void> {
 	await doPost(`/auth-providers/${authProviderID}/configure`, envs, opts);
+}
+
+export async function getAuthProviderConfiguration(
+	authProviderID: string
+): Promise<Record<string, string>> {
+	return (await doGet(`/auth-providers/${encodeURIComponent(authProviderID)}/configuration`, {
+		dontLogErrors: true
+	})) as Record<string, string>;
 }
 
 export async function revealAuthProvider(
@@ -591,6 +603,20 @@ export async function setLocalAuthUserPassword(
 
 export async function deleteLocalAuthUser(id: string, opts?: { fetch?: Fetcher }): Promise<void> {
 	await doDelete(`/local-auth/users/${id}`, opts);
+}
+
+// Support recovery
+
+// Returns the most recent support recovery exchange of the last 14 days, or undefined when the server
+// answers an empty notice. Errors are left to the caller rather than shown as a notification.
+export async function getRecoveryNotice(opts?: {
+	fetch?: Fetcher;
+}): Promise<RecoveryNotice | undefined> {
+	const notice = (await doGet('/recovery/notice', {
+		...opts,
+		dontLogErrors: true
+	})) as Partial<RecoveryNotice>;
+	return notice.exchangedAt ? (notice as RecoveryNotice) : undefined;
 }
 
 // Bootstrap
@@ -1631,45 +1657,56 @@ type OAuthDebuggerServer = Pick<MCPCatalogServer, 'id' | 'mcpCatalogID' | 'power
 
 // The OAuth debugger routes are scoped like the server they debug; the backend rejects a
 // catalog or workspace server requested through another scope.
-function oauthDebuggerPath(server: OAuthDebuggerServer, action: string): string {
+export function oauthDebuggerPath(server: OAuthDebuggerServer): string {
 	if (server.powerUserWorkspaceID) {
-		return `/workspaces/${server.powerUserWorkspaceID}/servers/${server.id}/oauth-debugger/${action}`;
+		return `/workspaces/${server.powerUserWorkspaceID}/servers/${server.id}/oauth-debugger`;
 	}
 	if (server.mcpCatalogID) {
-		return `/mcp-catalogs/${server.mcpCatalogID}/servers/${server.id}/oauth-debugger/${action}`;
+		return `/mcp-catalogs/${server.mcpCatalogID}/servers/${server.id}/oauth-debugger`;
 	}
-	return `/mcp-servers/${server.id}/oauth-debugger/${action}`;
+	return `/mcp-servers/${server.id}/oauth-debugger`;
+}
+
+// The entry OAuth debugger runs against a temporary instance of a catalog or workspace entry.
+export function oauthDebuggerEntryPath(
+	entity: 'catalog' | 'workspace',
+	scopeID: string,
+	entryID: string
+): string {
+	const scope = entity === 'workspace' ? 'workspaces' : 'mcp-catalogs';
+	return `/${scope}/${scopeID}/entries/${entryID}/oauth-debugger`;
+}
+
+export async function discoverOAuthDebuggerEntryMetadata(
+	path: string,
+	body: OAuthDebuggerEntryConfig,
+	opts?: { fetch?: Fetcher; dontLogErrors?: boolean }
+): Promise<OAuthMetadata> {
+	return (await doPost(`${path}/metadata`, body, opts)) as OAuthMetadata;
 }
 
 export async function registerMcpServerOAuthDebuggerClient(
-	server: OAuthDebuggerServer,
+	path: string,
+	body: OAuthDebuggerEntryConfig = {},
 	opts?: { fetch?: Fetcher; dontLogErrors?: boolean }
 ): Promise<OAuthDebuggerRegisterClientResponse> {
-	return (await doPost(
-		oauthDebuggerPath(server, 'client'),
-		{},
-		opts
-	)) as OAuthDebuggerRegisterClientResponse;
+	return (await doPost(`${path}/client`, body, opts)) as OAuthDebuggerRegisterClientResponse;
 }
 
 export async function getMCPServerOAuthDebuggerAuthorizationURL(
-	server: OAuthDebuggerServer,
-	body: OAuthDebuggerAuthorizationURLRequest,
+	path: string,
+	body: OAuthDebuggerAuthorizationURLRequest & OAuthDebuggerEntryConfig,
 	opts?: { fetch?: Fetcher; dontLogErrors?: boolean }
 ): Promise<OAuthDebuggerAuthorizationURL> {
-	return (await doPost(
-		oauthDebuggerPath(server, 'authorization-url'),
-		body,
-		opts
-	)) as OAuthDebuggerAuthorizationURL;
+	return (await doPost(`${path}/authorization-url`, body, opts)) as OAuthDebuggerAuthorizationURL;
 }
 
 export async function exchangeMCPServerOAuthDebuggerToken(
-	server: OAuthDebuggerServer,
-	body: OAuthDebuggerTokenRequest,
+	path: string,
+	body: OAuthDebuggerTokenRequest & OAuthDebuggerEntryConfig,
 	opts?: { fetch?: Fetcher; dontLogErrors?: boolean }
 ): Promise<OAuthToken> {
-	return (await doPost(oauthDebuggerPath(server, 'token'), body, opts)) as OAuthToken;
+	return (await doPost(`${path}/token`, body, opts)) as OAuthToken;
 }
 
 // MCP tunnels
@@ -1692,6 +1729,47 @@ export async function getMCPTunnel(id: string, opts?: RequestOptions): Promise<M
 export async function listMCPTunnels(opts?: RequestOptions): Promise<MCPTunnel[]> {
 	const response = (await doGet('/mcp-tunnels', opts)) as ItemsResponse<MCPTunnel>;
 	return response.items ?? [];
+}
+
+function catalogEntryTunnelPath(catalogID: string, sourceURL: string, entryKey: string) {
+	return `/mcp-catalogs/${catalogID}/entries/by-key/${encodeURIComponent(entryKey)}/tunnel?sourceURL=${encodeURIComponent(sourceURL)}`;
+}
+
+// getCatalogEntryTunnelAssignment returns undefined when the Git-synced entry has no tunnel assignment.
+export async function getCatalogEntryTunnelAssignment(
+	catalogID: string,
+	sourceURL: string,
+	entryKey: string,
+	opts?: RequestOptions
+): Promise<CatalogEntryTunnelAssignment | undefined> {
+	try {
+		return (await doGet(catalogEntryTunnelPath(catalogID, sourceURL, entryKey), {
+			...opts,
+			dontLogErrors: true
+		})) as CatalogEntryTunnelAssignment;
+	} catch (err) {
+		if (err instanceof HttpError && err.statusCode === 404) return undefined;
+		throw err;
+	}
+}
+
+export async function putCatalogEntryTunnelAssignment(
+	catalogID: string,
+	sourceURL: string,
+	entryKey: string,
+	body: { tunnelName: string; expectedURL: string }
+): Promise<CatalogEntryTunnelAssignment> {
+	return (await doPut(catalogEntryTunnelPath(catalogID, sourceURL, entryKey), body, {
+		dontLogErrors: true
+	})) as CatalogEntryTunnelAssignment;
+}
+
+export async function deleteCatalogEntryTunnelAssignment(
+	catalogID: string,
+	sourceURL: string,
+	entryKey: string
+): Promise<void> {
+	await doDelete(catalogEntryTunnelPath(catalogID, sourceURL, entryKey), { dontLogErrors: true });
 }
 
 export async function listTunnelConnections(opts?: RequestOptions): Promise<TunnelConnection[]> {
@@ -1830,6 +1908,16 @@ export async function confirmTempUserAsOwner(email: string) {
 		message: string;
 	};
 	return response;
+}
+
+export async function createLocalOwner(email: string, password: string) {
+	return (await doPost(
+		'/setup/local-owner',
+		{ email, password },
+		{
+			dontLogErrors: true
+		}
+	)) as { email: string; redirect: string };
 }
 
 export async function cancelTempLogin() {
@@ -2218,6 +2306,8 @@ export async function getTokenUsageStats(
 ): Promise<TokenUsageStats> {
 	const params = new URLSearchParams(tokenUsageQueryString(timeRange));
 	for (const id of filters.userIDs ?? []) params.append('user_id', id);
+	if (filters.includeOnBehalfOf) params.set('include_on_behalf_of', 'true');
+	for (const id of filters.onBehalfOf ?? []) params.append('on_behalf_of', id);
 	for (const model of filters.models ?? []) params.append('model', model);
 	for (const id of filters.apiKeyIDs ?? []) params.append('api_key_id', id);
 	return (await doGet(`/token-usage-stats?${params}`, opts)) as TokenUsageStats;

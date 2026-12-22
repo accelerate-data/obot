@@ -109,7 +109,7 @@ func TestMCPOAuthTokenChangeTriggersOwningServerNamespacedKey(t *testing.T) {
 		{
 			name: "replace",
 			mutate: func(c *Client, mcpID string) error {
-				return c.ReplaceMCPOAuthToken(t.Context(), triggerTestUser, mcpID, triggerTestURL, "", &oauth2.Config{ClientID: "client"}, &oauth2.Token{AccessToken: "token"})
+				return c.ReplaceMCPOAuthToken(t.Context(), triggerTestUser, mcpID, triggerTestURL, "", "", &oauth2.Config{ClientID: "client"}, &oauth2.Token{AccessToken: "token"})
 			},
 		},
 		{

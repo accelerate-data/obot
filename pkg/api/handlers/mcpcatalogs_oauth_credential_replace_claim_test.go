@@ -30,7 +30,7 @@ func TestReplaceOAuthCredentialsRejectsMismatchedProofWithoutMutatingActiveConfi
 		t.Fatalf("seed active OAuth credential: %v", err)
 	}
 	for _, mcpID := range []string{server.Name, instance.Name} {
-		if err := gateway.ReplaceMCPOAuthToken(t.Context(), instance.Spec.UserID, mcpID, entry.Spec.Manifest.RemoteConfig.FixedURL, "", &oauth2.Config{}, &oauth2.Token{AccessToken: "active-token-" + mcpID}); err != nil {
+		if err := gateway.ReplaceMCPOAuthToken(t.Context(), instance.Spec.UserID, mcpID, entry.Spec.Manifest.RemoteConfig.FixedURL, "", "", &oauth2.Config{}, &oauth2.Token{AccessToken: "active-token-" + mcpID}); err != nil {
 			t.Fatalf("seed active user token for %s: %v", mcpID, err)
 		}
 	}
@@ -48,7 +48,7 @@ func TestReplaceOAuthCredentialsRejectsMismatchedProofWithoutMutatingActiveConfi
 		t.Fatalf("active credential changed after rejected replacement: %#v", credential.Secrets)
 	}
 	for _, mcpID := range []string{server.Name, instance.Name} {
-		if _, err := gateway.GetMCPOAuthToken(t.Context(), instance.Spec.UserID, mcpID, entry.Spec.Manifest.RemoteConfig.FixedURL); err != nil {
+		if _, err := gateway.GetMCPOAuthToken(t.Context(), instance.Spec.UserID, mcpID, entry.Spec.Manifest.RemoteConfig.FixedURL, ""); err != nil {
 			t.Fatalf("active user token for %s was removed after rejected replacement: %v", mcpID, err)
 		}
 	}

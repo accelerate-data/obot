@@ -1,4 +1,4 @@
-import { BOOTSTRAP_AUTH_PROVIDER } from '$lib/constants';
+import { BOOTSTRAP_AUTH_PROVIDER, RECOVERY_AUTH_PROVIDER } from '$lib/constants';
 import { HttpError } from '$lib/errors';
 import { m } from '$lib/i18n';
 import { Group } from '$lib/services/admin/types';
@@ -73,6 +73,9 @@ import {
 	type VMCPInstance,
 	type VMCPManifest,
 	type VMCPConfiguration,
+	type VMCPConfigurationPresence,
+	type VMCPPreconfiguredOAuth,
+	type VMCPPreconfiguredOAuthAuthorization,
 	type Skill
 } from './types';
 
@@ -81,6 +84,14 @@ type ItemsResponse<T> = { items: T[] | null };
 export async function activateInitialLocalAuthOwner(setupToken: string): Promise<void> {
 	// The activation page renders setup-link failures inline, so they stay off the global toast store.
 	await doPost('/local-auth/activate', { setupToken }, { dontLogErrors: true });
+}
+
+export async function exchangeRecoveryGrant(grant: string): Promise<void> {
+	await doPost('/recovery/exchange', { grant }, { dontLogErrors: true });
+}
+
+export async function endRecoverySession(): Promise<void> {
+	await doPost('/recovery/sign-out', {});
 }
 
 export async function changeLocalAuthPassword(password: string): Promise<void> {
@@ -155,6 +166,15 @@ export async function revealVMCP(
 	return (await doPost(`/vmcps/${id}/reveal`, {}, opts)) as VMCPConfiguration;
 }
 
+export async function getVMCPComponentConfigurationPresence(
+	id: string,
+	componentId: string
+): Promise<VMCPConfigurationPresence> {
+	return (await doGet(
+		`/vmcps/${id}/components/${encodeURIComponent(componentId)}/configuration-presence`
+	)) as VMCPConfigurationPresence;
+}
+
 export async function updateVMCP(
 	id: string,
 	manifest: VMCPManifest,
@@ -165,6 +185,42 @@ export async function updateVMCP(
 
 export async function deleteVMCP(id: string, opts?: { fetch?: Fetcher }): Promise<void> {
 	await doDelete(`/vmcps/${id}`, opts);
+}
+
+// The preconfigured OAuth of one remote component of a shared vMCP. Admins, owners and auditors read
+// it; only admins and owners authorize and revoke it. Errors are returned to the caller, which shows
+// them beside the control that failed.
+function preconfiguredOAuthPath(vmcpID: string, componentID: string): string {
+	return `/vmcps/${encodeURIComponent(vmcpID)}/components/${encodeURIComponent(componentID)}/preconfigured-oauth`;
+}
+
+export async function getVMCPPreconfiguredOAuth(
+	vmcpID: string,
+	componentID: string,
+	opts?: { signal?: AbortSignal }
+): Promise<VMCPPreconfiguredOAuth> {
+	return (await doGet(preconfiguredOAuthPath(vmcpID, componentID), {
+		...opts,
+		dontLogErrors: true
+	})) as VMCPPreconfiguredOAuth;
+}
+
+export async function authorizeVMCPPreconfiguredOAuth(
+	vmcpID: string,
+	componentID: string
+): Promise<VMCPPreconfiguredOAuthAuthorization> {
+	return (await doPost(
+		preconfiguredOAuthPath(vmcpID, componentID),
+		{},
+		{ dontLogErrors: true }
+	)) as VMCPPreconfiguredOAuthAuthorization;
+}
+
+export async function revokeVMCPPreconfiguredOAuth(
+	vmcpID: string,
+	componentID: string
+): Promise<void> {
+	await doDelete(preconfiguredOAuthPath(vmcpID, componentID), { dontLogErrors: true });
 }
 
 export async function triggerVMCPUpdate(
@@ -879,16 +935,19 @@ export async function getProfile(opts?: { fetch?: Fetcher }): Promise<Profile> {
 		return obj.groups.includes(Group.ADMIN);
 	};
 	obj.hasAdminAccess = () => {
-		return obj.groups.includes(Group.ADMIN) || obj.groups.includes(Group.AUDITOR);
+		return obj.groups.includes(Group.ADMIN_READONLY) || obj.groups.includes(Group.AUDITOR);
 	};
 	obj.isAdminReadonly = () => {
-		return !obj.groups.includes(Group.ADMIN) && obj.groups.includes(Group.AUDITOR);
+		return !obj.groups.includes(Group.ADMIN) && !!obj.hasAdminAccess?.();
 	};
 	obj.isOwner = () => {
 		return obj.groups.includes(Group.OWNER);
 	};
 	obj.isBootstrapUser = () => {
 		return obj.currentAuthProvider === BOOTSTRAP_AUTH_PROVIDER;
+	};
+	obj.isRecoveryUser = () => {
+		return obj.currentAuthProvider === RECOVERY_AUTH_PROVIDER;
 	};
 	obj.loaded = true;
 	return obj;

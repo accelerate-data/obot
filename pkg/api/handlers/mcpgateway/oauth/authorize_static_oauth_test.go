@@ -285,7 +285,7 @@ func TestStaticOAuthCallbackExchangesAndDiscardsTokenBeforeNormalOAuth(t *testin
 	if result.Status != types.MCPStaticOAuthTestStatusSucceeded || result.FailureCategory != "" {
 		t.Fatalf("callback result = %+v, want succeeded", result)
 	}
-	if _, err := gateway.GetMCPOAuthToken(t.Context(), "user-1", "entry-1", provider.URL+"/mcp"); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if _, err := gateway.GetMCPOAuthToken(t.Context(), "user-1", "entry-1", provider.URL+"/mcp", ""); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("static OAuth callback persisted a user token: %v", err)
 	}
 	if recorder.Code != http.StatusFound || recorder.Header().Get("Location") != "/auth/oauth/complete" {
@@ -363,7 +363,7 @@ func TestStaticOAuthCallbackRecordsOnlySafeFailures(t *testing.T) {
 			if result.Status != types.MCPStaticOAuthTestStatusFailed || result.FailureCategory != tt.wantCategory {
 				t.Fatalf("callback result = %+v, want failed/%s", result, tt.wantCategory)
 			}
-			if _, err := gateway.GetMCPOAuthToken(t.Context(), "user-1", "entry-1", provider.URL+"/mcp"); !errors.Is(err, gorm.ErrRecordNotFound) {
+			if _, err := gateway.GetMCPOAuthToken(t.Context(), "user-1", "entry-1", provider.URL+"/mcp", ""); !errors.Is(err, gorm.ErrRecordNotFound) {
 				t.Fatalf("failed static OAuth callback persisted a user token: %v", err)
 			}
 			for _, sensitive := range []string{"provider-secret-body", "provider body contains secret code and token", "static-secret", "discard-me"} {

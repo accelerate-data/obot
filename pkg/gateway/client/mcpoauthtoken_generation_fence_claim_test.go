@@ -70,14 +70,14 @@ func fenceTestSecrets(clientID, clientSecret, generation string) map[string]stri
 }
 
 func writeFencedTestGrant(ctx context.Context, c *Client, mcpID, entryName, clientID, clientSecret, accessToken string) error {
-	return c.ReplaceMCPOAuthTokenWithCatalogCredentialGenerationFence(ctx, fenceTestUser, mcpID, fenceTestURL, "", entryName, "generation-1",
+	return c.ReplaceMCPOAuthTokenWithCatalogCredentialGenerationFence(ctx, fenceTestUser, mcpID, fenceTestURL, "", "", entryName, "generation-1",
 		&oauth2.Config{ClientID: clientID, ClientSecret: clientSecret},
 		&oauth2.Token{AccessToken: accessToken})
 }
 
 func requireNoFenceTestGrant(t *testing.T, c *Client) {
 	t.Helper()
-	if _, err := c.GetMCPOAuthToken(t.Context(), fenceTestUser, fenceTestMCPID, fenceTestURL); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if _, err := c.GetMCPOAuthToken(t.Context(), fenceTestUser, fenceTestMCPID, fenceTestURL, ""); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("stale grant was persisted: %v", err)
 	}
 }
@@ -98,7 +98,7 @@ func TestReplaceMCPOAuthTokenWithCatalogCredentialGenerationFence(t *testing.T) 
 		if err := writeFencedTestGrant(t.Context(), c, fenceTestMCPID, fenceTestEntry, "client-1", "secret-1", "access-1"); err != nil {
 			t.Fatalf("persist matching OAuth grant: %v", err)
 		}
-		stored, err := c.GetMCPOAuthToken(t.Context(), fenceTestUser, fenceTestMCPID, fenceTestURL)
+		stored, err := c.GetMCPOAuthToken(t.Context(), fenceTestUser, fenceTestMCPID, fenceTestURL, "")
 		if err != nil {
 			t.Fatalf("load persisted OAuth grant: %v", err)
 		}

@@ -15,18 +15,24 @@
 	import LicenseProviderDialog from '$lib/components/admin/license/LicenseProviderDialog.svelte';
 	import { describeGroupReference } from '$lib/components/admin/scim/groupReferences';
 	import IconButton from '$lib/components/primitives/IconButton.svelte';
-	import { CommonAuthProviderIds, PAGE_TRANSITION_DURATION, SCIM_VIEW_PATH } from '$lib/constants';
+	import {
+		CommonAuthProviderIds,
+		PAGE_TRANSITION_DURATION,
+		RECOVERY_AUTH_PROVIDER,
+		SCIM_VIEW_PATH
+	} from '$lib/constants';
 	import { HttpError, parseErrorContent } from '$lib/errors.js';
 	import { m } from '$lib/i18n';
 	import { reloadPage } from '$lib/navigation';
-	import { AdminService, UserService } from '$lib/services';
+	import { AdminService, Group, UserService } from '$lib/services';
 	import type {
 		AuthProvider,
 		ProviderParameter,
 		ResidualGroupData
 	} from '$lib/services/admin/types.js';
-	import { errors, license, profile, version } from '$lib/stores';
+	import { notifications, license, profile, version } from '$lib/stores';
 	import { adminConfigStore } from '$lib/stores/adminConfig.svelte.js';
+	import { canRegisterCommunity, hasLicense } from '$lib/stores/license.svelte';
 	import { clearUrlParams, resolve } from '$lib/url';
 	import { TriangleAlert, Info, CircleAlert, ArrowLeft, Trash2 } from '@lucide/svelte';
 	import { untrack } from 'svelte';
@@ -80,6 +86,7 @@
 	let providerConfigure = $state<ReturnType<typeof ProviderConfigure>>();
 	let configuringAuthProvider = $state<AuthProvider>();
 	let configuringAuthProviderValues = $state<Record<string, string>>();
+	let configurationRequest = 0;
 	// Whether the configuring provider has a stored configuration, active or staged.
 	let configuringAuthProviderStored = $state(false);
 	let atLeastOneConfigured = $derived(authProviders.some((provider) => provider.configured));
@@ -164,14 +171,20 @@
 	});
 	// A switch is only offered when this provider would replace a different one. Configuring the
 	// first provider on a fresh install stays the plain form.
-	let isOwner = $derived(!!profile.current.isOwner?.());
+	// A support recovery session switches providers as an Owner does. It may not reveal credentials or
+	// deconfigure a provider, so it re-enters secrets and gets no cleanup offer.
+	let recovering = $derived(!!profile.current.isRecoveryUser?.());
+	let canSwitchProvider = $derived(!!profile.current.isOwner?.() || recovering);
 	let isReadonly = $derived(!!profile.current.isAdminReadonly?.());
+	let canRevealCredentials = $derived(
+		!recovering && (!isReadonly || profile.current.groups.includes(Group.AUDITOR))
+	);
 	// Replacing the provider everyone signs in with is an owner operation, so an administrator is
 	// not offered the switch at all rather than being stopped partway through it.
 	function switchNeedsOwner(provider: AuthProvider) {
 		return (
 			!isReadonly &&
-			!isOwner &&
+			!canSwitchProvider &&
 			atLeastOneConfigured &&
 			!provider.configured &&
 			activeProvider?.id !== provider.id
@@ -276,7 +289,8 @@
 	// life.
 	let autoOpenedStagedSwitch = $state(false);
 	$effect(() => {
-		if (autoOpenedStagedSwitch || !isOwner || isBootstrapUser || localAuthConfigureOpen) return;
+		if (autoOpenedStagedSwitch || !canSwitchProvider || isBootstrapUser || localAuthConfigureOpen)
+			return;
 		if (!stagedProvider) return;
 
 		autoOpenedStagedSwitch = true;
@@ -312,7 +326,7 @@
 			if (err instanceof HttpError && err.statusCode === 404) {
 				// ignore, no current temp login to cancel
 			} else {
-				errors.append(err);
+				notifications.add(err);
 			}
 		}
 
@@ -325,7 +339,7 @@
 			).redirectUrl;
 			setupSignInDialog?.open();
 		} catch (err) {
-			errors.append(err);
+			notifications.add(err);
 		} finally {
 			setupLoading = false;
 		}
@@ -482,8 +496,10 @@
 			} catch (err: unknown) {
 				configureError = parseErrorContent(err).message;
 				// Group data left from an earlier configuration blocks setting a provider up for SCIM
-				// until its auth provider cleanup, which deconfiguring runs, removes it.
+				// until its auth provider cleanup, which deconfiguring runs, removes it. A support
+				// recovery session can't deconfigure, so it isn't offered the cleanup.
 				if (
+					!recovering &&
 					err instanceof HttpError &&
 					err.statusCode === 409 &&
 					configuringAuthProvider.scim &&
@@ -557,6 +573,10 @@
 		try {
 			const incoming = stagedProvider;
 			await AdminService.activateAuthProvider(stagedProvider.id);
+			if (recovering) {
+				await reloadWhenRecoveryEnds();
+				return;
+			}
 			confirmSwitch = false;
 			providerConfigure?.close();
 			await refreshAuthProviders();
@@ -569,6 +589,31 @@
 			providerConfigure?.open();
 		} finally {
 			switching = false;
+		}
+	}
+
+	const RECOVERY_END_POLL_INTERVAL_MS = 1000;
+	const RECOVERY_END_POLL_ATTEMPTS = 60;
+
+	// The switch is applied asynchronously and ends the recovery session once it takes effect. Wait for
+	// /api/me to stop answering as the recovery session, then reload into the new sign-in.
+	async function reloadWhenRecoveryEnds() {
+		for (let i = 0; i < RECOVERY_END_POLL_ATTEMPTS; i++) {
+			if (!(await stillRecovering())) break;
+			await new Promise((resolve) => setTimeout(resolve, RECOVERY_END_POLL_INTERVAL_MS));
+		}
+		reloadPage();
+	}
+
+	// Plain fetch keeps a signed-out answer from raising an error toast or the session expired dialog.
+	async function stillRecovering() {
+		try {
+			const resp = await fetch(`${UserService.baseURL}/me`);
+			if (!resp.ok) return false;
+			const me = (await resp.json()) as { currentAuthProvider?: string };
+			return me.currentAuthProvider === RECOVERY_AUTH_PROVIDER;
+		} catch {
+			return false;
 		}
 	}
 
@@ -612,7 +657,7 @@
 				}
 			}
 		} catch (err) {
-			errors.append(err);
+			notifications.add(err);
 		} finally {
 			deconfigureAuthProviderDialog?.close();
 			confirmDeconfigureAuthProvider = undefined;
@@ -636,7 +681,7 @@
 		if (updatedMatch) {
 			handleClickConfigure(updatedMatch);
 		} else {
-			errors.append(m.identity_access_auth_providers_fetch_config_failed());
+			notifications.add(m.identity_access_auth_providers_fetch_config_failed());
 		}
 
 		licenseRequiredProvider = undefined;
@@ -657,15 +702,21 @@
 		clearResidualGroupData();
 		configuringAuthProvider = authProvider;
 		configuringAuthProviderStored = false;
+		const request = ++configurationRequest;
 		try {
-			configuringAuthProviderValues = await AdminService.revealAuthProvider(authProvider.id);
+			const values = canRevealCredentials
+				? await AdminService.revealAuthProvider(authProvider.id)
+				: await AdminService.getAuthProviderConfiguration(authProvider.id);
+			// A later selection can finish loading before this request returns.
+			if (request !== configurationRequest) return;
+			configuringAuthProviderValues = values;
 			configuringAuthProviderStored = true;
 		} catch (err) {
-			// A 404 means no configuration is stored. Any other error leaves the stored configuration
-			// unknown, so the form is not opened: it would show another provider's values, and, for a
-			// provider whose choice of SCIM the configuration does not hold, offer the wrong choice.
+			if (request !== configurationRequest) return;
+			// A 404 means no configuration is stored. Other failures leave the saved values unknown
+			// and prevent the form from showing stale values or an incorrect SCIM setup choice.
 			if (!(err instanceof HttpError) || err.statusCode !== 404) {
-				errors.append(err);
+				notifications.add(err);
 				configuringAuthProvider = undefined;
 				return;
 			}
@@ -765,14 +816,14 @@
 					provider={authProvider}
 					staged={authProvider.staged}
 					onConfigure={() => handleClickConfigure(authProvider)}
-					onDeconfigure={activeProvider?.id === authProvider.id
+					onDeconfigure={activeProvider?.id === authProvider.id || recovering
 						? undefined
 						: () => {
 								confirmDeconfigureAuthProvider = authProvider;
 								deconfigureAuthProviderDialog?.open();
 							}}
 					readonly={isReadonly}
-					licenseKey={license.current.licenseKey}
+					hasLicense={hasLicense(license.current)}
 				/>
 			{/each}
 		</div>
@@ -1119,8 +1170,8 @@
 
 <LicenseProviderDialog
 	bind:provider={licenseRequiredProvider}
-	allowSignup={!licenseRequiredProvider?.configured}
-	licenseKey={license.current.licenseKey}
+	allowSignup={!licenseRequiredProvider?.configured && canRegisterCommunity(license.current)}
+	hasLicense={hasLicense(license.current)}
 	endpoint={AdminService.createCommunityLicense}
 	onSubmit={handleCommunitySubmit}
 	signUpMessage={m.identity_access_auth_providers_signup_message()}

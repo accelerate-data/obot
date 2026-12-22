@@ -3,11 +3,13 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	kuser "k8s.io/apiserver/pkg/authentication/user"
+	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -39,14 +42,28 @@ type localSetupProviderGetter struct {
 	name string
 }
 
+type roleChangeStorage struct {
+	kclient.WithWatch
+	failRoleChanges atomic.Bool
+}
+
 type localSetupFixture struct {
-	gateway   *gateway.Client
-	storage   storage.Client
-	provider  *localauth.Provider
-	handler   *LocalAuthHandler
-	setup     *setup.Handler
-	bootstrap *bootstrap.Bootstrap
-	getter    *localSetupProviderGetter
+	db          *gorm.DB
+	gateway     *gateway.Client
+	storage     storage.Client
+	roleChanges *roleChangeStorage
+	provider    *localauth.Provider
+	handler     *LocalAuthHandler
+	setup       *setup.Handler
+	bootstrap   *bootstrap.Bootstrap
+	getter      *localSetupProviderGetter
+}
+
+func (s *roleChangeStorage) Create(ctx context.Context, obj kclient.Object, opts ...kclient.CreateOption) error {
+	if _, ok := obj.(*v1.UserRoleChange); ok && s.failRoleChanges.Load() {
+		return errors.New("storage unavailable")
+	}
+	return s.WithWatch.Create(ctx, obj, opts...)
 }
 
 func (g *localSetupProviderGetter) GetConfiguredAuthProvider(context.Context) (string, error) {
@@ -62,13 +79,13 @@ func newLocalSetupFixture(t *testing.T) *localSetupFixture {
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate())
 
-	storageClient := newFakeStorage(t, &v1.UserDefaultRoleSetting{
+	storageClient := &roleChangeStorage{WithWatch: newFakeStorage(t, &v1.UserDefaultRoleSetting{
 		Name:      system.DefaultRoleSettingName,
 		Namespace: system.DefaultNamespace,
 		Spec: v1.UserDefaultRoleSettingSpec{
 			Role: apitypes.RoleBasic,
 		},
-	})
+	})}
 	c := gateway.New(t.Context(), db, storageClient, nil, nil, time.Hour, 10, 0, 0, 0, false)
 	t.Cleanup(func() { _ = c.Close() })
 
@@ -86,13 +103,15 @@ func newLocalSetupFixture(t *testing.T) *localSetupFixture {
 	require.NoError(t, err)
 
 	return &localSetupFixture{
-		gateway:   c,
-		storage:   storageClient,
-		provider:  provider,
-		handler:   NewLocalAuthHandler(provider),
-		setup:     setup.NewHandler("https://obot.example.com", boot, getter),
-		bootstrap: boot,
-		getter:    getter,
+		db:          services.DB.DB,
+		gateway:     c,
+		storage:     storageClient,
+		roleChanges: storageClient,
+		provider:    provider,
+		handler:     NewLocalAuthHandler(provider, getter),
+		setup:       setup.NewHandler("https://obot.example.com", boot, getter, provider),
+		bootstrap:   boot,
+		getter:      getter,
 	}
 }
 
@@ -286,7 +305,15 @@ func TestLocalAuthUserRoleProtections(t *testing.T) {
 					}
 					var orgUserID string
 					if target.provider != "" {
-						orgUserID = f.identity(t, localUser.Email, target.provider, target.role).User.GetUID()
+						role := target.role
+						if role == apitypes.RoleAuditor {
+							// Write a legacy auditor-only fixture directly because role updates reject it.
+							orgUserID = f.identity(t, localUser.Email, target.provider, apitypes.RoleBasic).User.GetUID()
+							require.NoError(t, f.db.WithContext(t.Context()).Model(&gwtypes.User{}).
+								Where("id = ?", orgUserID).Update("role", role).Error)
+						} else {
+							orgUserID = f.identity(t, localUser.Email, target.provider, role).User.GetUID()
+						}
 					}
 					sessionID := hash.String("target-session")
 					require.NoError(t, f.gateway.CreateLocalAuthSession(t.Context(), sessionID, localUser.ID, time.Now().Add(time.Hour)))
@@ -349,6 +376,67 @@ func TestLocalAuthUserRoleProtections(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// A support recovery session may list Local users and reset an Owner's password only while Local serves sign-ins, and
+// its reset requires a change at the next sign-in even when the request asks for none.
+func TestLocalAuthRecoveryReset(t *testing.T) {
+	passwordHash, err := localauth.HashPassword(localSetupPassword)
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name       string
+		configured string
+		wantCode   int
+	}{
+		{
+			name:       "local serves sign-ins",
+			configured: system.LocalAuthProvider,
+		},
+		{
+			name:       "another provider serves sign-ins",
+			configured: "github-auth-provider",
+			wantCode:   http.StatusForbidden,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newLocalSetupFixture(t)
+			f.getter.name = tt.configured
+			localUser, err := f.gateway.CreateLocalAuthUser(t.Context(), "owner@example.com", passwordHash, false)
+			require.NoError(t, err)
+			f.identity(t, localUser.Email, system.LocalAuthProvider, apitypes.RoleOwner)
+
+			asRecovery := func(request *http.Request) api.Context {
+				return api.Context{
+					Request:        request,
+					ResponseWriter: httptest.NewRecorder(),
+					GatewayClient:  f.gateway,
+					User:           &kuser.DefaultInfo{Extra: map[string][]string{"auth_provider_name": {system.RecoveryAuthProvider}}},
+				}
+			}
+			listErr := f.handler.List(asRecovery(httptest.NewRequest(http.MethodGet, "/api/local-auth/users", nil)))
+			request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"password":"replacement-password","requirePasswordChange":false}`))
+			request.SetPathValue("id", strconv.FormatUint(uint64(localUser.ID), 10))
+			resetErr := f.handler.SetPassword(asRecovery(request))
+
+			stored, err := f.gateway.LocalAuthUserByID(t.Context(), localUser.ID)
+			require.NoError(t, err)
+			if tt.wantCode != 0 {
+				for _, err := range []error{listErr, resetErr} {
+					var httpErr *apitypes.ErrHTTP
+					require.ErrorAs(t, err, &httpErr)
+					require.Equal(t, tt.wantCode, httpErr.Code)
+				}
+				require.Equal(t, passwordHash, stored.PasswordHash)
+				return
+			}
+
+			require.NoError(t, listErr)
+			require.NoError(t, resetErr)
+			require.NoError(t, localauth.VerifyPassword(stored.PasswordHash, "replacement-password"))
+			require.True(t, stored.RequirePasswordChange)
+		})
 	}
 }
 

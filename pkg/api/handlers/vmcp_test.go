@@ -13,11 +13,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/obot-platform/nah/pkg/router"
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/accesscontrolrule"
 	"github.com/obot-platform/obot/pkg/api"
+	"github.com/obot-platform/obot/pkg/controller/handlers/vmcpdrift"
 	gateway "github.com/obot-platform/obot/pkg/gateway/client"
 	gatewaytypes "github.com/obot-platform/obot/pkg/gateway/types"
+	"github.com/obot-platform/obot/pkg/principal/principaltest"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	storagescheme "github.com/obot-platform/obot/pkg/storage/scheme"
 	"github.com/obot-platform/obot/pkg/system"
@@ -32,12 +35,22 @@ import (
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
+const (
+	tunnelTestSource = "https://example.com/catalog"
+)
+
 type vmcpTestStorage struct {
 	kclient.WithWatch
 	next      int
 	onCreate  func(kclient.Object)
 	onUpdate  func(kclient.Object)
 	updateErr error
+}
+
+// tunnelReadFailureStorage fails reads of tunnels, as storage does when it is unavailable.
+type tunnelReadFailureStorage struct {
+	*vmcpTestStorage
+	fail bool
 }
 
 func TestVMCPHandlerRejectsProhibitedRequiredConfiguration(t *testing.T) {
@@ -77,7 +90,7 @@ func TestVMCPHandlerRejectsProhibitedRequiredConfiguration(t *testing.T) {
 				Request:       request,
 				Storage:       storage,
 				GatewayClient: newHandlerTestGateway(t),
-				User:          &user.DefaultInfo{UID: "admin", Groups: []string{types.GroupAdmin}},
+				User:          principaltest.AsUser(&user.DefaultInfo{UID: "admin", Groups: []string{types.GroupAdmin}}),
 			}
 			handler := NewVMCPHandler(nil, "", "")
 			switch operation {
@@ -89,7 +102,7 @@ func TestVMCPHandlerRejectsProhibitedRequiredConfiguration(t *testing.T) {
 				err = handler.TriggerUpdate(ctx)
 			}
 			var httpErr *types.ErrHTTP
-			if !errors.As(err, &httpErr) || httpErr.Code != http.StatusBadRequest || !strings.Contains(httpErr.Message, `required configuration "TOKEN" cannot be prohibited`) {
+			if !errors.As(err, &httpErr) || httpErr.Code != http.StatusBadRequest || !strings.Contains(httpErr.Message, `requires configuration "TOKEN": set its policy to fixed (with a value) or userAllowed`) {
 				t.Fatalf("expected 400 for prohibited required configuration, got %v", err)
 			}
 		})
@@ -121,7 +134,7 @@ func TestVMCPOwnerCanChangeComponentForceSingleUser(t *testing.T) {
 	storage := newVMCPTestStorage(vmcpCatalogEntryForTest("entry"))
 	gatewayClient := newHandlerTestGateway(t)
 	handler := vmcpHandlerForTest(t, storage)
-	owner := &user.DefaultInfo{Name: "user-1", UID: "user-1", Groups: []string{types.GroupAPI}}
+	owner := principaltest.AsUser(&user.DefaultInfo{Name: "user-1", UID: "user-1", Groups: []string{types.GroupAPI}})
 	manifest := testVMCPManifest()
 	manifest.Components[0].ForceSingleUser = true
 	created := callVMCPCreate(t, storage, gatewayClient, handler, manifest, owner)
@@ -182,7 +195,7 @@ func TestMigratedVMCPAllowsAdminToDisableComponentForceSingleUser(t *testing.T) 
 		GatewayClient:  newHandlerTestGateway(t),
 		Request:        request,
 		Storage:        storage,
-		User:           &user.DefaultInfo{UID: "admin", Groups: []string{types.GroupAdmin}},
+		User:           principaltest.AsUser(&user.DefaultInfo{UID: "admin", Groups: []string{types.GroupAdmin}}),
 	})
 	if err != nil {
 		t.Fatalf("administrator could not disable forceSingleUser: %v", err)
@@ -235,7 +248,7 @@ func TestVMCPHandlerUpdateRejectsCatalogSyncedVMCP(t *testing.T) {
 				GatewayClient:  newHandlerTestGateway(t),
 				Request:        request,
 				Storage:        storage,
-				User:           &user.DefaultInfo{UID: "admin", Groups: []string{types.GroupAdmin}},
+				User:           principaltest.AsUser(&user.DefaultInfo{UID: "admin", Groups: []string{types.GroupAdmin}}),
 			})
 			var httpErr *types.ErrHTTP
 			if !errors.As(err, &httpErr) || httpErr.Code != http.StatusBadRequest || !strings.Contains(httpErr.Message, "catalog synced vMCP vmcp1synced cannot be updated via API") {
@@ -254,7 +267,7 @@ func TestVMCPHandlerUpdateMissingVMCPReturnsGetError(t *testing.T) {
 		GatewayClient:  newHandlerTestGateway(t),
 		Request:        request,
 		Storage:        storage,
-		User:           &user.DefaultInfo{UID: "admin", Groups: []string{types.GroupAdmin}},
+		User:           principaltest.AsUser(&user.DefaultInfo{UID: "admin", Groups: []string{types.GroupAdmin}}),
 	})
 	if err == nil || !strings.Contains(err.Error(), "failed to get VMCP") {
 		t.Fatalf("expected get error before reading the manifest, got %v", err)
@@ -269,9 +282,9 @@ func TestVMCPHandlerCreateAppliesScopeAndDefaults(t *testing.T) {
 	manifest.Profiles = nil
 	manifest.Components[0].Configuration = []types.VMCPConfigurationPolicy{{Key: "TOKEN"}}
 
-	created := callVMCPCreate(t, storage, gatewayClient, handler, manifest, &user.DefaultInfo{
+	created := callVMCPCreate(t, storage, gatewayClient, handler, manifest, principaltest.AsUser(&user.DefaultInfo{
 		Name: "user-1", UID: "user-1", Groups: []string{types.GroupAPI},
-	})
+	}))
 	if created.UserID != "user-1" {
 		t.Fatalf("personal VMCP userID = %q, want user-1", created.UserID)
 	}
@@ -282,9 +295,9 @@ func TestVMCPHandlerCreateAppliesScopeAndDefaults(t *testing.T) {
 		t.Fatalf("default configuration policy = %q, want prohibited", got)
 	}
 
-	shared := callVMCPCreate(t, storage, gatewayClient, handler, manifest, &user.DefaultInfo{
+	shared := callVMCPCreate(t, storage, gatewayClient, handler, manifest, principaltest.AsUser(&user.DefaultInfo{
 		Name: "admin", UID: "admin", Groups: []string{types.GroupAdmin},
-	})
+	}))
 	if shared.UserID != "" {
 		t.Fatalf("administrator-created VMCP userID = %q, want shared VMCP", shared.UserID)
 	}
@@ -295,9 +308,9 @@ func TestVMCPHandlerCreateAppliesScopeAndDefaults(t *testing.T) {
 		t.Fatalf("unexpected shared default profile subjects: %#v", shared.Profiles[0].Subjects)
 	}
 
-	personal := callVMCPCreate(t, storage, gatewayClient, handler, testVMCPManifest(), &user.DefaultInfo{
+	personal := callVMCPCreate(t, storage, gatewayClient, handler, testVMCPManifest(), principaltest.AsUser(&user.DefaultInfo{
 		Name: "admin", UID: "user-1", Groups: []string{types.GroupAdmin},
-	}, "?scope=personal")
+	}), "?scope=personal")
 	if personal.UserID != "user-1" {
 		t.Fatalf("administrator-created personal VMCP userID = %q, want user-1", personal.UserID)
 	}
@@ -382,9 +395,9 @@ func TestVMCPHandlerCreateStoresStaticConfigurationInCredential(t *testing.T) {
 		{Key: "USER_HEADER", Policy: types.VMCPConfigurationPolicyUserAllowed},
 	}
 
-	created := callVMCPCreate(t, storage, gatewayClient, NewVMCPHandler(nil, "", ""), manifest, &user.DefaultInfo{
+	created := callVMCPCreate(t, storage, gatewayClient, NewVMCPHandler(nil, "", ""), manifest, principaltest.AsUser(&user.DefaultInfo{
 		Name: "admin", UID: "admin", Groups: []string{types.GroupAdmin},
-	})
+	}))
 	if !published {
 		t.Fatal("static configuration hash was not published")
 	}
@@ -460,7 +473,7 @@ func TestVMCPHandlerUpdatePreservesStaticConfiguration(t *testing.T) {
 			storage := newVMCPTestStorage(vmcpCatalogEntryForTest("entry"))
 			gatewayClient := newHandlerTestGateway(t)
 			handler := NewVMCPHandler(nil, "", "")
-			admin := &user.DefaultInfo{UID: "admin", Groups: []string{types.GroupAdmin}}
+			admin := principaltest.AsUser(&user.DefaultInfo{UID: "admin", Groups: []string{types.GroupAdmin}})
 			manifest := testVMCPManifest()
 			manifest.Components[0].Configuration = []types.VMCPConfigurationPolicy{
 				{
@@ -714,11 +727,11 @@ func TestVMCPHandlerUpdateDefaultsFromStoredPersonalScope(t *testing.T) {
 		Request:        request,
 		Storage:        storage,
 		GatewayClient:  gatewayClient,
-		User: &user.DefaultInfo{
+		User: principaltest.AsUser(&user.DefaultInfo{
 			Name:   "admin",
 			UID:    "admin",
 			Groups: []string{types.GroupAdmin},
-		},
+		}),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -756,7 +769,7 @@ func TestVMCPHandlerCreateDefersCleanupWhenPublishingStaticConfigurationFails(t 
 		Request:       httptest.NewRequest(http.MethodPost, "/api/vmcps", bytes.NewReader(body)),
 		Storage:       storage,
 		GatewayClient: gatewayClient,
-		User:          &user.DefaultInfo{UID: "admin", Groups: []string{types.GroupAdmin}},
+		User:          principaltest.AsUser(&user.DefaultInfo{UID: "admin", Groups: []string{types.GroupAdmin}}),
 	})
 	if err == nil || !strings.Contains(err.Error(), "failed to publish VMCP static configuration") {
 		t.Fatalf("Create() error = %v, want static configuration publication error", err)
@@ -868,13 +881,13 @@ func TestVMCPHandlerListFiltersByProfileForAdministrators(t *testing.T) {
 		Name:      "vmcp-visible",
 		Namespace: system.DefaultNamespace,
 		Spec: v1.VMCPSpec{
-			CreatorUserID: "admin",
+			CreatorUserID: "101",
 			Manifest: types.VMCPManifest{
 				Profiles: []types.VMCPProfile{{
 					Name: "administrator",
 					Subjects: []types.Subject{{
 						Type: types.SubjectTypeUser,
-						ID:   "admin",
+						ID:   "101",
 					}},
 				}},
 			},
@@ -889,7 +902,7 @@ func TestVMCPHandlerListFiltersByProfileForAdministrators(t *testing.T) {
 					Name: "other-user",
 					Subjects: []types.Subject{{
 						Type: types.SubjectTypeUser,
-						ID:   "other",
+						ID:   "102",
 					}},
 				}},
 			},
@@ -899,7 +912,7 @@ func TestVMCPHandlerListFiltersByProfileForAdministrators(t *testing.T) {
 		Name:      "vmcp-hidden-personal",
 		Namespace: system.DefaultNamespace,
 		Spec: v1.VMCPSpec{
-			UserID: "owner",
+			UserID: "103",
 		},
 	}
 	storage := newVMCPTestStorage(visible, hiddenShared, hiddenPersonal)
@@ -908,11 +921,11 @@ func TestVMCPHandlerListFiltersByProfileForAdministrators(t *testing.T) {
 		ResponseWriter: recorder,
 		Request:        httptest.NewRequest(http.MethodGet, "/api/vmcps", nil),
 		Storage:        storage,
-		User: &user.DefaultInfo{
-			Name:   "admin",
-			UID:    "admin",
-			Groups: []string{types.GroupAPI, types.GroupAdmin},
-		},
+		User: principaltest.AsUser(&user.DefaultInfo{
+			Name:   "101",
+			UID:    "101",
+			Groups: types.RoleAdmin.Groups(),
+		}),
 	})
 	if err != nil {
 		t.Fatalf("List() error = %v", err)
@@ -1015,11 +1028,11 @@ func TestVMCPHandlerLimitsSharedVMCPToUserProfiles(t *testing.T) {
 	}{
 		{
 			name: "non-admin sees only their components and profiles",
-			user: &user.DefaultInfo{
+			user: principaltest.AsUser(&user.DefaultInfo{
 				UID:    "1",
 				Groups: []string{types.GroupAPI},
 				Extra:  map[string][]string{"obot_groups": {"team"}},
-			},
+			}),
 			wantComponents: []string{"gmail", "drive", "calendar", "tasks"},
 			wantProfiles:   []string{"user", "team"},
 			wantStatuses:   []string{"Gmail", "Drive"},
@@ -1056,10 +1069,10 @@ func TestVMCPHandlerLimitsSharedVMCPToUserProfiles(t *testing.T) {
 		},
 		{
 			name: "administrator sees the full definition",
-			user: &user.DefaultInfo{
+			user: principaltest.AsUser(&user.DefaultInfo{
 				UID:    "1",
-				Groups: []string{types.GroupAPI, types.GroupAdmin},
-			},
+				Groups: types.RoleAdmin.Groups(),
+			}),
 			wantComponents: []string{"gmail", "outlook", "drive", "calendar", "tasks"},
 			wantProfiles:   []string{"user", "team", "other"},
 			wantStatuses:   []string{"Gmail", "Outlook", "Drive"},
@@ -1068,10 +1081,22 @@ func TestVMCPHandlerLimitsSharedVMCPToUserProfiles(t *testing.T) {
 		},
 		{
 			name: "auditor sees the full definition",
-			user: &user.DefaultInfo{
+			user: principaltest.AsUser(&user.DefaultInfo{
 				UID:    "3",
 				Groups: []string{types.GroupAPI, types.GroupAuditor},
-			},
+			}),
+			wantComponents: []string{"gmail", "outlook", "drive", "calendar", "tasks"},
+			wantProfiles:   []string{"user", "team", "other"},
+			wantStatuses:   []string{"Gmail", "Outlook", "Drive"},
+			wantTools:      allTools,
+			wantReady:      false,
+		},
+		{
+			name: "read-only administrator sees the full definition",
+			user: principaltest.AsUser(&user.DefaultInfo{
+				UID:    "3",
+				Groups: []string{types.GroupAPI, types.GroupAdminReadonly},
+			}),
 			wantComponents: []string{"gmail", "outlook", "drive", "calendar", "tasks"},
 			wantProfiles:   []string{"user", "team", "other"},
 			wantStatuses:   []string{"Gmail", "Outlook", "Drive"},
@@ -1097,7 +1122,7 @@ func TestVMCPHandlerLimitsSharedVMCPToUserProfiles(t *testing.T) {
 			}
 
 			listURL := "/api/vmcps"
-			if slices.Contains(tt.user.Groups, types.GroupAuditor) {
+			if slices.Contains(tt.user.Groups, types.GroupAuditor) || slices.Contains(tt.user.Groups, types.GroupAdminReadonly) {
 				listURL += "?all=true"
 			}
 			recorder := httptest.NewRecorder()
@@ -1166,7 +1191,7 @@ func TestVMCPInstanceSelectionValidation(t *testing.T) {
 					ResponseWriter: httptest.NewRecorder(),
 					Request:        req,
 					Storage:        storage,
-					User:           &user.DefaultInfo{UID: "1", Extra: map[string][]string{"auth_provider_groups": {"team"}}},
+					User:           principaltest.AsUser(&user.DefaultInfo{UID: "1", Extra: map[string][]string{"auth_provider_groups": {"team"}}}),
 				}
 				if method == http.MethodPost {
 					err = NewVMCPInstanceHandler().Create(ctx)
@@ -1194,7 +1219,7 @@ func TestVMCPInstanceCreateIsIdempotentPerUserAndVMCP(t *testing.T) {
 	}
 	storage := newVMCPTestStorage(vmcp)
 	handler := NewVMCPInstanceHandler()
-	u := &user.DefaultInfo{Name: "user-1", UID: "user-1", Groups: []string{types.GroupAPI}}
+	u := principaltest.AsUser(&user.DefaultInfo{Name: "1", UID: "1", Groups: []string{types.GroupAPI}})
 	manifest := types.VMCPInstanceManifest{VMCPID: vmcp.Name, ComponentSet: map[string]types.VMCPComponentSet{"component": {AllowedTools: []string{"tool-a"}}}}
 
 	first := callVMCPInstanceCreate(t, storage, handler, manifest, u)
@@ -1242,7 +1267,7 @@ func TestVMCPInstanceListHidesInstanceAfterProfileAccessLoss(t *testing.T) {
 		ResponseWriter: recorder,
 		Request:        request,
 		Storage:        storage,
-		User:           &user.DefaultInfo{Name: "user-1", UID: "user-1", Groups: []string{types.GroupAPI}},
+		User:           principaltest.AsUser(&user.DefaultInfo{Name: "user-1", UID: "user-1", Groups: []string{types.GroupAPI}}),
 	})
 	if err != nil {
 		t.Fatalf("List() error = %v", err)
@@ -1299,7 +1324,7 @@ func TestVMCPInstanceConfigureStoresOnlyUserAllowedConfiguration(t *testing.T) {
 		Request:        request,
 		Storage:        storage,
 		GatewayClient:  gatewayClient,
-		User:           &user.DefaultInfo{Name: "user-1", UID: "user-1", Groups: []string{types.GroupAPI}},
+		User:           principaltest.AsUser(&user.DefaultInfo{Name: "user-1", UID: "user-1", Groups: []string{types.GroupAPI}}),
 	})
 	if err != nil {
 		t.Fatalf("Configure() error = %v", err)
@@ -1349,7 +1374,7 @@ func TestVMCPInstanceConfigureRejectsFixedConfiguration(t *testing.T) {
 		Request:        request,
 		Storage:        newVMCPTestStorage(vmcp, instance),
 		GatewayClient:  newHandlerTestGateway(t),
-		User:           &user.DefaultInfo{Name: "user-1", UID: "user-1", Groups: []string{types.GroupAPI}},
+		User:           principaltest.AsUser(&user.DefaultInfo{Name: "user-1", UID: "user-1", Groups: []string{types.GroupAPI}}),
 	})
 	if err == nil {
 		t.Fatal("Configure() accepted fixed configuration")
@@ -1362,6 +1387,9 @@ func newVMCPTestStorage(objects ...kclient.Object) *vmcpTestStorage {
 		WithObjects(objects...).
 		WithIndex(&v1.VMCPInstance{}, "spec.userID", func(object kclient.Object) []string {
 			return []string{object.(*v1.VMCPInstance).Spec.UserID}
+		}).
+		WithIndex(&v1.MCPServerCatalogEntry{}, "spec.mcpCatalogName", func(object kclient.Object) []string {
+			return []string{object.(*v1.MCPServerCatalogEntry).Spec.MCPCatalogName}
 		}).
 		WithIndex(&v1.VMCPInstance{}, "spec.manifest.vmcpID", func(object kclient.Object) []string {
 			return []string{object.(*v1.VMCPInstance).Spec.Manifest.VMCPID}
@@ -1482,8 +1510,8 @@ func TestLoadComponentSnapshotsDefersOAuthReadinessToPersistenceFence(t *testing
 			err := vmcpHandlerForTest(t, storage).loadComponentSnapshots(api.Context{
 				Request: httptest.NewRequest(http.MethodPost, "/api/vmcps", nil),
 				Storage: storage,
-				User:    &user.DefaultInfo{UID: "user-1", Groups: []string{types.GroupAdmin}},
-			}, &manifest, "", existing)
+				User:    principaltest.AsUser(&user.DefaultInfo{UID: "user-1", Groups: []string{types.GroupAdmin}}),
+			}, &manifest, "", existing, tt.rejectUnconfigured, nil)
 			require.NoError(t, err, "snapshot loading does not decide credential readiness before acquiring the persistence fence")
 		})
 	}
@@ -1501,7 +1529,7 @@ func TestVMCPCreateRejectsUnconfiguredStaticOAuthServer(t *testing.T) {
 		Request:        httptest.NewRequest(http.MethodPost, "/api/vmcps", bytes.NewReader(body)),
 		ResponseWriter: httptest.NewRecorder(),
 		Storage:        storage,
-		User:           &user.DefaultInfo{UID: "user-1", Groups: []string{types.GroupAdmin}},
+		User:           principaltest.AsUser(&user.DefaultInfo{UID: "user-1", Groups: []string{types.GroupAdmin}}),
 	})
 	require.ErrorContains(t, err, "requires administrator static OAuth configuration")
 	var vmcps v1.VMCPList
@@ -1544,7 +1572,7 @@ func TestVMCPComponentSnapshots(t *testing.T) {
 		Context: system.MCPOAuthCredentialName(entry.Name), Name: system.StaticOAuthCredentialName,
 		Secrets: map[string]string{"CLIENT_ID": "client", "CLIENT_SECRET": "secret", "GENERATION": "proved", "MCP_URL": entry.Spec.Manifest.RemoteConfig.FixedURL},
 	}))
-	u := &user.DefaultInfo{UID: "user-1"}
+	u := principaltest.AsUser(&user.DefaultInfo{UID: "user-1"})
 	manifest := testVMCPManifest()
 	manifest.Components[0].MCPCatalogID = "forged-catalog"
 	manifest.Components[0].CatalogEntry.Manifest.Name = "forged-snapshot"
@@ -1707,8 +1735,8 @@ func TestVMCPSnapshotLoadingPrunesDisallowedProfileTools(t *testing.T) {
 			if err := vmcpHandlerForTest(t, storage).loadComponentSnapshots(api.Context{
 				Request: httptest.NewRequest(http.MethodPost, "/api/vmcps", nil),
 				Storage: storage,
-				User:    &user.DefaultInfo{UID: "user-1", Groups: []string{types.GroupAdmin}},
-			}, &manifest, "", nil); err != nil {
+				User:    principaltest.AsUser(&user.DefaultInfo{UID: "user-1", Groups: []string{types.GroupAdmin}}),
+			}, &manifest, "", nil, true, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := manifest.Validate(); (err != nil) != tc.wantError {
@@ -1734,7 +1762,7 @@ func TestVMCPRemovalPrunesProfileComponents(t *testing.T) {
 	storage := newVMCPTestStorage(vmcpCatalogEntryForTest("entry"))
 	handler := vmcpHandlerForTest(t, storage)
 	gatewayClient := newHandlerTestGateway(t)
-	u := &user.DefaultInfo{UID: "user-1", Groups: []string{types.GroupAdmin}}
+	u := principaltest.AsUser(&user.DefaultInfo{UID: "user-1", Groups: []string{types.GroupAdmin}})
 	manifest := testVMCPManifest()
 	second := manifest.Components[0]
 	second.Name = "second"
@@ -1760,11 +1788,15 @@ func TestVMCPRemovalPrunesProfileComponents(t *testing.T) {
 	if err := storage.Get(t.Context(), kclient.ObjectKey{Namespace: system.DefaultNamespace, Name: created.ID}, &stored); err != nil {
 		t.Fatal(err)
 	}
+	require.Len(t, stored.Spec.Manifest.Profiles, len(manifest.Profiles))
 	for i := range manifest.Profiles {
 		delete(manifest.Profiles[i].Permissions.AllowedComponents, removedID)
 		if len(manifest.Profiles[i].Permissions.AllowedComponents) == 0 {
 			manifest.Profiles[i].Permissions.AllowedComponents = nil // Empty grants are omitted in storage JSON.
 		}
+		// Profiles sent without IDs are new, so the update assigns them.
+		require.NotEmpty(t, stored.Spec.Manifest.Profiles[i].ID)
+		manifest.Profiles[i].ID = stored.Spec.Manifest.Profiles[i].ID
 	}
 	if !reflect.DeepEqual(stored.Spec.Manifest.Profiles, manifest.Profiles) {
 		t.Fatalf("profiles = %#v, want %#v", stored.Spec.Manifest.Profiles, manifest.Profiles)
@@ -1779,7 +1811,7 @@ func TestVMCPTriggerUpdateValidatesAllComponentsBeforeSaving(t *testing.T) {
 			second.Spec.Manifest.RemoteConfig = &types.RemoteCatalogConfig{FixedURL: "https://example.com/mcp"}
 			storage := newVMCPTestStorage(first, second)
 			handler := vmcpHandlerForTest(t, storage)
-			u := &user.DefaultInfo{UID: "user-1"}
+			u := principaltest.AsUser(&user.DefaultInfo{UID: "user-1"})
 			manifest := testVMCPManifest()
 			manifest.Components = append(manifest.Components, types.VMCPComponent{Name: "second", MCPServerCatalogEntryID: second.Name})
 			created := callVMCPCreate(t, storage, newHandlerTestGateway(t), handler, manifest, u)
@@ -1878,7 +1910,7 @@ func TestVMCPComponentAccess(t *testing.T) {
 					MCPServerCatalogEntryID: second.Name,
 					MCPCatalogID:            "catalog", // Must not grant access to an entry in a different scope.
 				})
-				u := &user.DefaultInfo{UID: "user-1"}
+				u := principaltest.AsUser(&user.DefaultInfo{UID: "user-1"})
 				if !tc.personal {
 					u.Groups = []string{types.GroupAdmin}
 				}
@@ -1963,7 +1995,7 @@ func TestVMCPHandlerCreateRefusesProfilesForMissingSCIMGroups(t *testing.T) {
 		Request:        httptest.NewRequest(http.MethodPost, "/api/vmcps", bytes.NewReader(body)),
 		Storage:        storage,
 		GatewayClient:  gatewayClient,
-		User:           &user.DefaultInfo{Name: "admin", UID: "admin", Groups: []string{types.GroupAdmin}},
+		User:           principaltest.AsUser(&user.DefaultInfo{Name: "admin", UID: "admin", Groups: []string{types.GroupAdmin}}),
 	})
 	if err == nil || !strings.Contains(err.Error(), "okta/00g-missing") || !strings.Contains(err.Error(), "push the group") {
 		t.Fatalf("Create() error = %v, want a refusal of the missing group", err)
@@ -1982,7 +2014,7 @@ func TestVMCPTriggerUpdateReleasesOutdatedConnectionSnapshots(t *testing.T) {
 	entry.Spec.Manifest.RemoteConfig = &types.RemoteCatalogConfig{FixedURL: "https://example.com/v2"}
 	storage := newVMCPTestStorage(entry)
 	handler := vmcpHandlerForTest(t, storage)
-	u := &user.DefaultInfo{UID: "user-1"}
+	u := principaltest.AsUser(&user.DefaultInfo{UID: "user-1"})
 	created := callVMCPCreate(t, storage, newHandlerTestGateway(t), handler, testVMCPManifest(), u)
 	var parent v1.VMCP
 	require.NoError(t, storage.Get(t.Context(), kclient.ObjectKey{Namespace: system.DefaultNamespace, Name: created.ID}, &parent))
@@ -2045,7 +2077,7 @@ func TestVMCPTriggerUpdatePublishesBeforeReleasingConnectionSnapshots(t *testing
 	second.Spec.Manifest.RemoteConfig = &types.RemoteCatalogConfig{FixedURL: "https://example.com/mcp"}
 	storage := newVMCPTestStorage(entry, second)
 	handler := vmcpHandlerForTest(t, storage)
-	u := &user.DefaultInfo{UID: "user-1"}
+	u := principaltest.AsUser(&user.DefaultInfo{UID: "user-1"})
 	manifest := testVMCPManifest()
 	manifest.Components = append(manifest.Components, types.VMCPComponent{Name: "second", MCPServerCatalogEntryID: second.Name})
 	created := callVMCPCreate(t, storage, newHandlerTestGateway(t), handler, manifest, u)
@@ -2131,6 +2163,74 @@ func TestVMCPTriggerUpdatePublishesBeforeReleasingConnectionSnapshots(t *testing
 	require.False(t, concurrentStatusWrite)
 }
 
+func TestVMCPConnectionURLComponentsUseRequestingUsersEffectiveSnapshots(t *testing.T) {
+	vmcp := &v1.VMCP{Name: "vmcp1urls", Namespace: system.DefaultNamespace}
+	vmcp.Spec.Manifest.Profiles = []types.VMCPProfile{{
+		Name:        "default",
+		Subjects:    []types.Subject{{Type: types.SubjectTypeSelector, ID: "*"}},
+		Permissions: types.VMCPProfilePermissions{AllowAllComponents: true},
+	}}
+	component := types.VMCPComponent{ID: "provider"}
+	component.CatalogEntry.Manifest.RemoteConfig = &types.RemoteCatalogConfig{Hostname: "gitmcp.io"}
+	vmcp.Spec.Manifest.Components = []types.VMCPComponent{component}
+	// A migrated connection retains the URL it was deployed with.
+	legacy := *component.DeepCopy()
+	legacy.SourceDigest = utils.Digest([]any{component, ""})
+	legacy.CatalogEntry.Manifest.RemoteConfig.FixedURL = "https://gitmcp.io/docs"
+	instance := &v1.VMCPInstance{Name: "vmcpi1urls", Namespace: system.DefaultNamespace}
+	instance.Spec.Manifest.VMCPID = vmcp.Name
+	instance.Spec.UserID = "301"
+	instance.Spec.LegacyComponents = []types.VMCPComponent{legacy}
+	for _, tc := range []struct {
+		name     string
+		userID   string
+		disabled bool
+		want     []string
+	}{
+		{
+			name:   "retained snapshot has a fixed URL",
+			userID: "301",
+			want:   []string{},
+		},
+		{
+			name:   "other users supply the URL",
+			userID: "302",
+			want:   []string{"provider"},
+		},
+		{
+			name:     "disabled components need no URL",
+			userID:   "302",
+			disabled: true,
+			want:     []string{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			connection := instance.DeepCopy()
+			connections := []kclient.Object{vmcp, connection}
+			if tc.disabled {
+				other := &v1.VMCPInstance{Name: "vmcpi2urls", Namespace: system.DefaultNamespace}
+				other.Spec.Manifest.VMCPID = vmcp.Name
+				other.Spec.UserID = "302"
+				other.Spec.LegacyDisabledComponents = []string{component.ID}
+				connections = append(connections, other)
+			}
+			req := api.Context{
+				Request: httptest.NewRequest(http.MethodGet, "/api/vmcps/"+vmcp.Name, nil),
+				Storage: newVMCPTestStorage(connections...),
+				User:    principaltest.AsUser(&user.DefaultInfo{UID: tc.userID}),
+			}
+			resolved, err := vmcpconfig.FindInstance(req.Context(), req.Storage, vmcp.Namespace, vmcp.Name, req.User.GetUID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := convertVMCPForInstance(req, *vmcp, resolved)
+			if !reflect.DeepEqual(got.ConnectionURLComponents, tc.want) {
+				t.Fatalf("connection URL components = %v, want %v", got.ConnectionURLComponents, tc.want)
+			}
+		})
+	}
+}
+
 func TestVMCPCallbackPathsUseRequestingUsersEffectiveSnapshots(t *testing.T) {
 	vmcp := &v1.VMCP{Name: "vmcp1paths", Namespace: system.DefaultNamespace}
 	vmcp.Spec.Manifest.Profiles = []types.VMCPProfile{{
@@ -2146,7 +2246,7 @@ func TestVMCPCallbackPathsUseRequestingUsersEffectiveSnapshots(t *testing.T) {
 	legacy.CatalogEntry.Manifest.RemoteConfig.LocalhostCallbackPath = "/retained"
 	instance := &v1.VMCPInstance{Name: "vmcpi1paths", Namespace: system.DefaultNamespace}
 	instance.Spec.Manifest.VMCPID = vmcp.Name
-	instance.Spec.UserID = "owner"
+	instance.Spec.UserID = "301"
 	instance.Spec.LegacyComponents = []types.VMCPComponent{legacy}
 	for _, tc := range []struct {
 		name     string
@@ -2156,17 +2256,17 @@ func TestVMCPCallbackPathsUseRequestingUsersEffectiveSnapshots(t *testing.T) {
 	}{
 		{
 			name:   "retained callback",
-			userID: "owner",
+			userID: "301",
 			want:   []string{"/retained"},
 		},
 		{
 			name:   "other users do not inherit snapshots",
-			userID: "other",
+			userID: "302",
 			want:   []string{"/current"},
 		},
 		{
 			name:     "disabled components require no callbacks",
-			userID:   "owner",
+			userID:   "301",
 			disabled: true,
 			want:     []string{},
 		},
@@ -2179,7 +2279,7 @@ func TestVMCPCallbackPathsUseRequestingUsersEffectiveSnapshots(t *testing.T) {
 			req := api.Context{
 				Request: httptest.NewRequest(http.MethodGet, "/api/vmcps/"+vmcp.Name, nil),
 				Storage: newVMCPTestStorage(vmcp, connection),
-				User:    &user.DefaultInfo{UID: tc.userID},
+				User:    principaltest.AsUser(&user.DefaultInfo{UID: tc.userID}),
 			}
 			resolved, err := vmcpconfig.FindInstance(req.Context(), req.Storage, vmcp.Namespace, vmcp.Name, req.User.GetUID())
 			if err != nil {
@@ -2244,16 +2344,16 @@ func TestVMCPHandlerListMinimal(t *testing.T) {
 	hidden.Spec.UserID = "other"
 	storage := newVMCPTestStorage(vmcp, hidden)
 
-	owner := &user.DefaultInfo{
+	owner := principaltest.AsUser(&user.DefaultInfo{
 		Name:   "owner",
 		UID:    "owner",
 		Groups: []string{types.GroupAPI},
-	}
-	admin := &user.DefaultInfo{
+	})
+	admin := principaltest.AsUser(&user.DefaultInfo{
 		Name:   "admin",
 		UID:    "admin",
-		Groups: []string{types.GroupAPI, types.GroupAdmin},
-	}
+		Groups: types.RoleAdmin.Groups(),
+	})
 
 	for _, tc := range []struct {
 		name    string
@@ -2337,6 +2437,7 @@ func TestVMCPHandlerListMinimal(t *testing.T) {
 			for _, obj := range tc.want {
 				expected := convertVMCP(vmcpForUser(api.Context{User: tc.user}, *obj))
 				expected.LocalhostCallbackPaths = []string{}
+				expected.ConnectionURLComponents = []string{}
 				fullItems = append(fullItems, convertVMCP(*obj))
 				if tc.minimal {
 					minimizeVMCP(&expected)
@@ -2518,5 +2619,515 @@ func TestReleaseOutdatedLegacyComponentsKeepsGoingPastARefusal(t *testing.T) {
 		if kept := len(stored.Spec.LegacyComponents) > 0; kept != wantLegacy {
 			t.Errorf("%s kept its outdated snapshot = %v, want %v", name, kept, wantLegacy)
 		}
+	}
+}
+
+func (s *tunnelReadFailureStorage) Get(ctx context.Context, key kclient.ObjectKey, obj kclient.Object, opts ...kclient.GetOption) error {
+	if _, ok := obj.(*v1.MCPTunnel); ok && s.fail {
+		return errors.New("storage unavailable")
+	}
+	return s.vmcpTestStorage.Get(ctx, key, obj, opts...)
+}
+
+// newTunnelAssignmentStorage stores a synced catalog, a tunnel that allows https://1.1.1.1/*, and one Git-managed
+// remote entry per fixed URL, each with a current assignment to that tunnel. Entries are named entry0, entry1, ...
+func newTunnelAssignmentStorage(t *testing.T, fixedURLs ...string) *tunnelReadFailureStorage {
+	t.Helper()
+	catalog := &v1.MCPCatalog{Name: "catalog", Namespace: system.DefaultNamespace}
+	catalog.SetSources([]string{tunnelTestSource})
+	objects := []kclient.Object{catalog, &v1.MCPTunnel{
+		Name:      "mt1office",
+		Namespace: system.DefaultNamespace,
+		Spec: v1.MCPTunnelSpec{
+			Manifest: types.MCPTunnelManifest{DisplayName: "Office", AllowedURLs: []string{"https://1.1.1.1/*"}},
+		},
+	}}
+	for i, fixedURL := range fixedURLs {
+		entry := vmcpCatalogEntryForTest(fmt.Sprintf("entry%d", i))
+		entry.Annotations = map[string]string{v1.CatalogEntryTunnelSourceRevisionAnnotation: catalog.TunnelSourceRevision(tunnelTestSource)}
+		entry.Spec.SourceURL = tunnelTestSource
+		entry.Spec.Manifest.EntryKey = entry.Name
+		entry.Spec.Manifest.RemoteConfig = &types.RemoteCatalogConfig{FixedURL: fixedURL}
+		entry.Spec.TunnelAssignment = &v1.CatalogEntryTunnelAssignment{
+			SourceURL:   tunnelTestSource,
+			EntryKey:    entry.Name,
+			TunnelName:  "mt1office",
+			ExpectedURL: fixedURL,
+		}
+		objects = append(objects, entry)
+	}
+	return &tunnelReadFailureStorage{vmcpTestStorage: newVMCPTestStorage(objects...)}
+}
+
+// createTunnelTestVMCP stores a vMCP whose components snapshot each entry without its tunnel, as before the
+// assignment was made. Component i uses entry i.
+func createTunnelTestVMCP(t *testing.T, storage *tunnelReadFailureStorage, entries int) *v1.VMCP {
+	t.Helper()
+	manifest := testVMCPManifest()
+	manifest.Components = nil
+	for i := range entries {
+		var entry v1.MCPServerCatalogEntry
+		require.NoError(t, storage.Get(t.Context(), kclient.ObjectKey{Namespace: system.DefaultNamespace, Name: fmt.Sprintf("entry%d", i)}, &entry))
+		manifest.Components = append(manifest.Components, types.VMCPComponent{
+			ID:                      fmt.Sprintf("component%d", i),
+			Name:                    fmt.Sprintf("component%d", i),
+			MCPCatalogID:            "catalog",
+			MCPServerCatalogEntryID: entry.Name,
+			CatalogEntry:            types.MCPServerCatalogEntrySnapshot{Manifest: entry.Spec.Manifest},
+		})
+	}
+	vmcp := &v1.VMCP{
+		Name:      "vmcp1tunnel",
+		Namespace: system.DefaultNamespace,
+		Spec:      v1.VMCPSpec{UserID: "user-1", Manifest: manifest},
+	}
+	require.NoError(t, storage.Create(t.Context(), vmcp))
+	return vmcp
+}
+
+func triggerTunnelTestVMCPUpdate(t *testing.T, storage *tunnelReadFailureStorage, vmcp *v1.VMCP) (types.VMCPManifest, error) {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodPost, "/api/vmcps/"+vmcp.Name+"/trigger-update", nil)
+	request.SetPathValue("vmcp_id", vmcp.Name)
+	err := vmcpHandlerForTest(t, storage).TriggerUpdate(api.Context{
+		ResponseWriter: httptest.NewRecorder(),
+		Request:        request,
+		Storage:        storage,
+		User:           principaltest.AsUser(&user.DefaultInfo{UID: "user-1"}),
+	})
+	var stored v1.VMCP
+	require.NoError(t, storage.Get(t.Context(), kclient.ObjectKeyFromObject(vmcp), &stored))
+	return stored.Spec.Manifest, err
+}
+
+func TestTriggerUpdateAdoptsTunnelAssignment(t *testing.T) {
+	storage := newTunnelAssignmentStorage(t, "https://1.1.1.1/mcp")
+	vmcp := createTunnelTestVMCP(t, storage, 1)
+
+	manifest, err := triggerTunnelTestVMCPUpdate(t, storage, vmcp)
+
+	require.NoError(t, err)
+	require.Equal(t, "mt1office", manifest.Components[0].CatalogEntry.Manifest.RemoteConfig.TunnelName)
+}
+
+// TestTriggerUpdateKeepsTunnelOfRenamedOrRemovedEntry checks a manually managed vMCP that adopted a tunnel assignment
+// and still points at the old object after Git renamed or removed its entry, which sync detaches with its assignment
+// cleared. Updating keeps the tunnel, from the replacement or, for a removed entry, from the deployed snapshot while the
+// tunnel still allows its URL. Clearing the assignment on the replacement is a change the update adopts.
+func TestTriggerUpdateKeepsTunnelOfRenamedOrRemovedEntry(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		replacement     bool
+		clearAssignment bool
+		narrowTunnel    bool
+		wantTunnel      string
+		wantErr         bool
+	}{
+		{
+			name:        "renamed",
+			replacement: true,
+			wantTunnel:  "mt1office",
+		},
+		{
+			name:       "removed",
+			wantTunnel: "mt1office",
+		},
+		{
+			name:            "renamed, then the assignment was cleared",
+			replacement:     true,
+			clearAssignment: true,
+		},
+		{
+			name:         "removed, then the tunnel stopped allowing the URL",
+			narrowTunnel: true,
+			wantTunnel:   "mt1office",
+			wantErr:      true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			storage := newTunnelAssignmentStorage(t, "https://1.1.1.1/mcp")
+			vmcp := createTunnelTestVMCP(t, storage, 1)
+			_, err := triggerTunnelTestVMCPUpdate(t, storage, vmcp)
+			require.NoError(t, err)
+
+			var old v1.MCPServerCatalogEntry
+			require.NoError(t, storage.Get(t.Context(), kclient.ObjectKey{Namespace: system.DefaultNamespace, Name: "entry0"}, &old))
+			if tt.replacement {
+				replacement := old.DeepCopy()
+				replacement.ResourceVersion = ""
+				replacement.Name = "entry0renamed"
+				replacement.Spec.Manifest.Name = "Renamed"
+				if tt.clearAssignment {
+					replacement.Spec.TunnelAssignment = nil
+				}
+				require.NoError(t, storage.Create(t.Context(), replacement))
+			}
+			old.Spec.Detached = true
+			old.Spec.TunnelAssignment = nil
+			delete(old.Annotations, v1.CatalogEntryTunnelSourceRevisionAnnotation)
+			require.NoError(t, storage.Update(t.Context(), &old))
+			if tt.narrowTunnel {
+				var tunnel v1.MCPTunnel
+				require.NoError(t, storage.Get(t.Context(), kclient.ObjectKey{Namespace: system.DefaultNamespace, Name: "mt1office"}, &tunnel))
+				tunnel.Spec.Manifest.AllowedURLs = []string{"https://3.3.3.3/*"}
+				require.NoError(t, storage.Update(t.Context(), &tunnel))
+			}
+
+			manifest, err := triggerTunnelTestVMCPUpdate(t, storage, vmcp)
+
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tt.wantTunnel, manifest.Components[0].CatalogEntry.Manifest.RemoteConfig.TunnelName)
+		})
+	}
+}
+
+// TestTriggerUpdateKeepsSnapshotOfBlockedComponent checks that a component whose assignment is no longer valid keeps
+// serving its previous snapshot while the others are updated.
+func TestTriggerUpdateKeepsSnapshotOfBlockedComponent(t *testing.T) {
+	storage := newTunnelAssignmentStorage(t, "https://1.1.1.1/mcp", "https://2.2.2.2/mcp")
+	vmcp := createTunnelTestVMCP(t, storage, 2)
+
+	manifest, err := triggerTunnelTestVMCPUpdate(t, storage, vmcp)
+
+	require.NoError(t, err)
+	require.Equal(t, "mt1office", manifest.Components[0].CatalogEntry.Manifest.RemoteConfig.TunnelName)
+	require.Equal(t, vmcp.Spec.Manifest.Components[1], manifest.Components[1])
+}
+
+// TestTriggerUpdateFailsWhenEveryComponentIsBlocked checks that an update that can adopt nothing reports why, and
+// still releases connections' outdated snapshots so drift detection stops reporting an update.
+func TestTriggerUpdateFailsWhenEveryComponentIsBlocked(t *testing.T) {
+	storage := newTunnelAssignmentStorage(t, "https://2.2.2.2/mcp")
+	vmcp := createTunnelTestVMCP(t, storage, 1)
+	legacy := vmcp.Spec.Manifest.Components[0]
+	legacy.SourceDigest = utils.Digest([]any{vmcp.Spec.Manifest.Components[0], ""})
+	legacy.CatalogEntry.Manifest.Name = "outdated"
+	instance := &v1.VMCPInstance{
+		Name:      "connection",
+		Namespace: system.DefaultNamespace,
+		Spec: v1.VMCPInstanceSpec{
+			Manifest:         types.VMCPInstanceManifest{VMCPID: vmcp.Name},
+			LegacyComponents: []types.VMCPComponent{legacy},
+		},
+	}
+	require.NoError(t, storage.Create(t.Context(), instance))
+
+	manifest, err := triggerTunnelTestVMCPUpdate(t, storage, vmcp)
+
+	httpErr, ok := errors.AsType[*types.ErrHTTP](err)
+	require.True(t, ok, "error = %v", err)
+	require.Equal(t, http.StatusBadRequest, httpErr.Code)
+	require.Equal(t, vmcp.Spec.Manifest.Components, manifest.Components)
+	require.NoError(t, storage.Get(t.Context(), kclient.ObjectKeyFromObject(instance), instance))
+	require.Empty(t, instance.Spec.LegacyComponents)
+}
+
+// TestTriggerUpdateFailsWhenAssignmentCannotBeChecked checks that an unreadable tunnel is not taken for an invalid
+// assignment: the update fails to be retried, rather than reporting success with the component left behind.
+func TestTriggerUpdateFailsWhenAssignmentCannotBeChecked(t *testing.T) {
+	storage := newTunnelAssignmentStorage(t, "https://1.1.1.1/mcp", "https://1.1.1.1/other")
+	vmcp := createTunnelTestVMCP(t, storage, 2)
+	storage.fail = true
+
+	manifest, err := triggerTunnelTestVMCPUpdate(t, storage, vmcp)
+
+	require.ErrorContains(t, err, "storage unavailable")
+	httpErr, ok := errors.AsType[*types.ErrHTTP](err)
+	require.False(t, ok && httpErr.Code == http.StatusBadRequest, "error = %v", err)
+	require.Equal(t, vmcp.Spec.Manifest.Components, manifest.Components)
+}
+
+// TestReleaseOutdatedLegacyComponentsReleasesThoseOfBlockedComponents checks that connections release an outdated
+// snapshot of a component the update could not refresh: they move onto the component's kept snapshot, which the blocked
+// assignment does not change.
+func TestReleaseOutdatedLegacyComponentsReleasesThoseOfBlockedComponents(t *testing.T) {
+	component := types.VMCPComponent{
+		ID:   "component",
+		Name: "component",
+		CatalogEntry: types.MCPServerCatalogEntrySnapshot{
+			Manifest: types.MCPServerCatalogEntryManifest{Name: "current", Runtime: types.RuntimeNPX},
+		},
+	}
+	legacy := component
+	legacy.SourceDigest = utils.Digest([]any{component, ""})
+	legacy.CatalogEntry.Manifest.Name = "outdated"
+	vmcp := v1.VMCP{Spec: v1.VMCPSpec{Manifest: types.VMCPManifest{Components: []types.VMCPComponent{component}}}}
+	instance := &v1.VMCPInstance{Spec: v1.VMCPInstanceSpec{LegacyComponents: []types.VMCPComponent{legacy}}}
+
+	require.True(t, releaseOutdatedLegacyComponentsOf(vmcp, instance))
+	require.Empty(t, instance.Spec.LegacyComponents)
+}
+
+// TestReleaseClearsDriftOfComponentWithInvalidAssignment checks that once an update releases a connection's outdated
+// snapshot of a component whose assignment is invalid, drift detection no longer reports that the vMCP needs an update.
+func TestReleaseClearsDriftOfComponentWithInvalidAssignment(t *testing.T) {
+	const target = "https://1.1.1.1/mcp"
+	catalog := &v1.MCPCatalog{Name: "catalog", Namespace: "default"}
+	catalog.SetSources([]string{tunnelTestSource})
+	entry := &v1.MCPServerCatalogEntry{
+		Name:        "entry",
+		Namespace:   "default",
+		Annotations: map[string]string{v1.CatalogEntryTunnelSourceRevisionAnnotation: catalog.TunnelSourceRevision(tunnelTestSource)},
+		Spec: v1.MCPServerCatalogEntrySpec{
+			MCPCatalogName: catalog.Name,
+			SourceURL:      tunnelTestSource,
+			Manifest: types.MCPServerCatalogEntryManifest{
+				Name:         "Server",
+				EntryKey:     "server",
+				Runtime:      types.RuntimeRemote,
+				RemoteConfig: &types.RemoteCatalogConfig{FixedURL: target},
+			},
+			// The tunnel it names does not exist, so the assignment is invalid.
+			TunnelAssignment: &v1.CatalogEntryTunnelAssignment{
+				SourceURL:   tunnelTestSource,
+				EntryKey:    "server",
+				TunnelName:  "mt1office",
+				ExpectedURL: target,
+			},
+		},
+	}
+	snapshot := types.MCPServerCatalogEntrySnapshot{Manifest: entry.Spec.Manifest}
+	component := types.VMCPComponent{
+		ID:                      "server",
+		Name:                    "server",
+		MCPServerCatalogEntryID: entry.Name,
+		CatalogEntry:            snapshot,
+		SourceDigest:            vmcpconfig.SourceDigest(snapshot),
+	}
+	vmcp := &v1.VMCP{
+		Name:      "vmcp1bundle",
+		Namespace: "default",
+		Spec:      v1.VMCPSpec{Manifest: types.VMCPManifest{Components: []types.VMCPComponent{component}}},
+	}
+	legacy := *component.DeepCopy()
+	legacy.SourceDigest = utils.Digest([]any{component, ""})
+	legacy.CatalogEntry.Manifest.Name = "Older"
+	instance := &v1.VMCPInstance{
+		Name:      "instance",
+		Namespace: "default",
+		Spec: v1.VMCPInstanceSpec{
+			Manifest:         types.VMCPInstanceManifest{VMCPID: vmcp.Name},
+			LegacyComponents: []types.VMCPComponent{legacy},
+		},
+	}
+	client := clientfake.NewClientBuilder().WithScheme(storagescheme.Scheme).WithObjects(catalog, entry, vmcp, instance).
+		WithStatusSubresource(vmcp).
+		WithIndex(&v1.MCPServerCatalogEntry{}, "spec.mcpCatalogName", func(object kclient.Object) []string {
+			return []string{object.(*v1.MCPServerCatalogEntry).Spec.MCPCatalogName}
+		}).
+		WithIndex(&v1.VMCPInstance{}, "spec.manifest.vmcpID", func(object kclient.Object) []string {
+			return []string{object.(*v1.VMCPInstance).Spec.Manifest.VMCPID}
+		}).
+		Build()
+	needsUpdate := func() bool {
+		t.Helper()
+		var current v1.VMCP
+		require.NoError(t, client.Get(t.Context(), kclient.ObjectKeyFromObject(vmcp), &current))
+		require.NoError(t, vmcpdrift.DetectDrift(router.Request{Ctx: t.Context(), Client: client, Object: &current}, nil))
+		require.NoError(t, client.Get(t.Context(), kclient.ObjectKeyFromObject(vmcp), &current))
+		require.Len(t, current.Status.Components, 1)
+		require.NotEmpty(t, current.Status.Components[0].TunnelAssignmentError)
+		return current.Status.Components[0].NeedsUpdate
+	}
+	require.True(t, needsUpdate(), "the connection retains an outdated snapshot")
+
+	if releaseOutdatedLegacyComponentsOf(*vmcp, instance) {
+		require.NoError(t, client.Update(t.Context(), instance))
+	}
+
+	require.False(t, needsUpdate())
+}
+
+func TestVMCPForUserReportsHiddenMissingSource(t *testing.T) {
+	tests := []struct {
+		name      string
+		sourceURL string
+		wantReady bool
+	}{
+		{
+			name:      "GitOps vMCP is not ready",
+			sourceURL: "https://github.com/example/catalog",
+			wantReady: false,
+		},
+		{
+			name:      "UI vMCP keeps serving its snapshot",
+			sourceURL: "",
+			wantReady: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vmcp := v1.VMCP{
+				Spec: v1.VMCPSpec{
+					SourceURL: tt.sourceURL,
+					Manifest: types.VMCPManifest{
+						Components: []types.VMCPComponent{
+							{ID: "hidden", Name: "Hidden"},
+							{ID: "visible", Name: "Visible"},
+						},
+						Profiles: []types.VMCPProfile{{
+							Name:        "user",
+							Subjects:    []types.Subject{{Type: types.SubjectTypeUser, ID: "1"}},
+							Permissions: types.VMCPProfilePermissions{AllowedComponents: map[string]types.VMCPComponentSet{"visible": {}}},
+						}},
+					},
+				},
+				Status: v1.VMCPStatus{Components: []v1.VMCPComponentStatus{
+					{Name: "Hidden", SourceMissing: true},
+					{Name: "Visible", Ready: true},
+				}},
+			}
+			caller := principaltest.AsUser(&user.DefaultInfo{UID: "1", Groups: []string{types.GroupAPI}})
+
+			got := vmcpForUser(api.Context{User: caller}, vmcp)
+
+			if len(got.Status.Components) != 1 || got.Status.Components[0].Name != "Visible" {
+				t.Fatalf("statuses = %+v, want only Visible", got.Status.Components)
+			}
+			if got.Status.Ready != tt.wantReady {
+				t.Fatalf("ready = %v, want %v", got.Status.Ready, tt.wantReady)
+			}
+		})
+	}
+}
+
+func TestConvertVMCPReportsMissingSourceToUsersItIsHiddenFrom(t *testing.T) {
+	tests := []struct {
+		name              string
+		sourceURL         string
+		hiddenStatus      v1.VMCPComponentStatus
+		wantSourceMissing bool
+	}{
+		{
+			name:              "GitOps vMCP with a missing entry",
+			sourceURL:         "https://github.com/example/catalog",
+			hiddenStatus:      v1.VMCPComponentStatus{Name: "Hidden", SourceMissing: true},
+			wantSourceMissing: true,
+		},
+		{
+			name:         "GitOps vMCP that is still deploying",
+			sourceURL:    "https://github.com/example/catalog",
+			hiddenStatus: v1.VMCPComponentStatus{Name: "Hidden", Error: "component deployment: Progressing"},
+		},
+		{
+			name:         "UI vMCP keeps serving its snapshot",
+			hiddenStatus: v1.VMCPComponentStatus{Name: "Hidden", SourceMissing: true},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vmcp := v1.VMCP{
+				Spec: v1.VMCPSpec{
+					SourceURL: tt.sourceURL,
+					Manifest: types.VMCPManifest{
+						Components: []types.VMCPComponent{
+							{ID: "hidden", Name: "Hidden"},
+							{ID: "visible", Name: "Visible"},
+						},
+						Profiles: []types.VMCPProfile{{
+							Name:        "user",
+							Subjects:    []types.Subject{{Type: types.SubjectTypeUser, ID: "1"}},
+							Permissions: types.VMCPProfilePermissions{AllowedComponents: map[string]types.VMCPComponentSet{"visible": {}}},
+						}},
+					},
+				},
+				Status: v1.VMCPStatus{Components: []v1.VMCPComponentStatus{
+					tt.hiddenStatus,
+					{Name: "Visible", Ready: true},
+				}},
+			}
+			caller := principaltest.AsUser(&user.DefaultInfo{UID: "1", Groups: []string{types.GroupAPI}})
+
+			got := convertVMCPForInstance(api.Context{User: caller}, vmcp, nil)
+
+			if got.Status.SourceMissing != tt.wantSourceMissing {
+				t.Fatalf("sourceMissing = %v, want %v", got.Status.SourceMissing, tt.wantSourceMissing)
+			}
+		})
+	}
+}
+
+func TestVMCPTriggerUpdateLeavesCatalogSyncedSnapshotsToSync(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// outdatedConnection gives a connection an outdated snapshot to release.
+		outdatedConnection bool
+		wantErr            bool
+	}{
+		{
+			name:    "an outdated component is refused",
+			wantErr: true,
+		},
+		{
+			name:               "an outdated connection snapshot is released",
+			outdatedConnection: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := vmcpCatalogEntryForTest("entry")
+			entry.Spec.Manifest.RemoteConfig = &types.RemoteCatalogConfig{FixedURL: "https://example.com/v1"}
+			storage := newVMCPTestStorage(entry)
+			handler := vmcpHandlerForTest(t, storage)
+			u := principaltest.AsUser(&user.DefaultInfo{UID: "user-1"})
+			created := callVMCPCreate(t, storage, newHandlerTestGateway(t), handler, testVMCPManifest(), u)
+			var parent v1.VMCP
+			require.NoError(t, storage.Get(t.Context(), kclient.ObjectKey{Namespace: system.DefaultNamespace, Name: created.ID}, &parent))
+			parent.Spec.SourceURL = "https://github.com/example/catalog"
+			require.NoError(t, storage.Update(t.Context(), &parent))
+			component := parent.Spec.Manifest.Components[0]
+
+			// The entry changes, so the component is behind it. Only catalog sync may adopt that.
+			entry.Spec.Manifest.RemoteConfig = &types.RemoteCatalogConfig{FixedURL: "https://example.com/v2"}
+			require.NoError(t, storage.Update(t.Context(), entry))
+
+			var instance *v1.VMCPInstance
+			if tc.outdatedConnection {
+				legacy := *component.DeepCopy()
+				legacy.SourceDigest = utils.Digest([]any{component, parent.Spec.ComponentStaticConfigurationHashes[component.ID]})
+				legacy.ToolPrefix = "mine_"
+				legacy.CatalogEntry.Manifest.RemoteConfig = &types.RemoteCatalogConfig{FixedURL: "https://example.com/v0"}
+				instance = &v1.VMCPInstance{
+					Name:      "outdated",
+					Namespace: system.DefaultNamespace,
+					Spec: v1.VMCPInstanceSpec{
+						UserID:           "user-1",
+						LegacySlug:       "outdated",
+						Manifest:         types.VMCPInstanceManifest{VMCPID: parent.Name},
+						LegacyComponents: []types.VMCPComponent{legacy},
+					},
+				}
+				require.NoError(t, storage.Create(t.Context(), instance))
+			}
+
+			request := httptest.NewRequest(http.MethodPost, "/api/vmcps/"+created.ID+"/trigger-update", nil)
+			request.SetPathValue("vmcp_id", created.ID)
+			err := handler.TriggerUpdate(api.Context{
+				ResponseWriter: httptest.NewRecorder(),
+				Request:        request,
+				Storage:        storage,
+				User:           u,
+			})
+			if tc.wantErr {
+				var httpErr *types.ErrHTTP
+				require.ErrorAs(t, err, &httpErr)
+				require.Equal(t, http.StatusBadRequest, httpErr.Code)
+				require.Contains(t, httpErr.Message, "catalog sync")
+			} else {
+				require.NoError(t, err)
+			}
+
+			var stored v1.VMCP
+			require.NoError(t, storage.Get(t.Context(), kclient.ObjectKeyFromObject(&parent), &stored))
+			require.Equal(t, parent.Spec.Manifest, stored.Spec.Manifest, "the vMCP keeps its deployed snapshot")
+			if instance != nil {
+				var got v1.VMCPInstance
+				require.NoError(t, storage.Get(t.Context(), kclient.ObjectKeyFromObject(instance), &got))
+				require.Empty(t, got.Spec.LegacyComponents, "the outdated connection snapshot is released")
+			}
+		})
 	}
 }

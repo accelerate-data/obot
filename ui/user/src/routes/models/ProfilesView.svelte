@@ -5,8 +5,8 @@
 	import Skeleton from '$lib/components/Skeleton.svelte';
 	import IconButton from '$lib/components/primitives/IconButton.svelte';
 	import Table from '$lib/components/table/Table.svelte';
-	import { PAGE_TRANSITION_DURATION } from '$lib/constants';
 	import { m } from '$lib/i18n';
+	import { createAgentLookup } from '$lib/runes/agentLookup.svelte';
 	import { AdminService } from '$lib/services';
 	import type { ModelAccessPolicy } from '$lib/services/admin/types';
 	import { listBudgets, type Budget } from '$lib/services/llm-gateway/gateway';
@@ -17,6 +17,7 @@
 	import { accessibleModels, profile } from '$lib/stores';
 	import {
 		convertSubjectsToTableData,
+		hasNamedAgent,
 		resolveSubjects,
 		type ResolvedSubjects
 	} from '$lib/subjectResolver';
@@ -31,20 +32,22 @@
 	import ProfileForm from './profiles/ProfileForm.svelte';
 	import { Info, Plus, Trash2, UsersRound } from '@lucide/svelte';
 	import { onMount } from 'svelte';
-	import { fly } from 'svelte/transition';
 
 	let profiles = $state<ModelAccessPolicy[]>([]);
 	let budgets = $state<Budget[]>([]);
 	let policies = $state<GuardrailPolicy[]>([]);
 	let loading = $state(true);
 	let usersAndGroups = $state<ResolvedSubjects>();
+	// The agents the profiles name, by ID. Without them (they are listed for admins and auditors) an agent is named by its ID.
+	const agentLookup = createAgentLookup(() =>
+		hasNamedAgent(profiles.flatMap((p) => p.subjects ?? []))
+	);
 	let toDelete = $state<ModelAccessPolicy>();
 
 	let query = $derived(page.url.searchParams.get('query') || '');
 	let initSort = $derived(getTableUrlParamsSort());
 	let readonly = $derived(profile.current.isAdminReadonly?.());
 	let showCreate = $derived(page.url.searchParams.has('new') && !readonly);
-	const duration = PAGE_TRANSITION_DURATION;
 
 	// How many users and groups a row names before it says how many more there are; the cell's
 	// tooltip names them all.
@@ -84,7 +87,8 @@
 		} finally {
 			loading = false;
 		}
-		resolveSubjects(profiles.flatMap((p) => p.subjects ?? []))
+		const subjects = profiles.flatMap((p) => p.subjects ?? []);
+		resolveSubjects(subjects)
 			.then((resolved) => (usersAndGroups = resolved))
 			.catch((err) => console.error('Failed to load users and groups:', err));
 	}
@@ -99,7 +103,8 @@
 		return convertSubjectsToTableData(
 			p.subjects ?? [],
 			usersAndGroups.users,
-			usersAndGroups.groups
+			usersAndGroups.groups,
+			{ agents: agentLookup.current }
 		).map((row) => row.displayName);
 	}
 
@@ -140,9 +145,7 @@
 </script>
 
 {#if showCreate}
-	<div in:fly|global={{ x: 100, duration }} out:fly|global={{ x: -100, duration }}>
-		<ProfileForm />
-	</div>
+	<ProfileForm />
 {:else}
 	<div>
 		{#if loading}

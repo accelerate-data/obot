@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -185,31 +186,83 @@ func TestGetOAuthMetadataPathAndRootFallbackUsesMetadataScope(t *testing.T) {
 	require.Equal(t, []string{"authorization_code"}, registration.GrantTypes)
 }
 
-func TestGetOAuthMetadataAddsOfflineAccessWhenRefreshSupported(t *testing.T) {
+func TestGetOAuthMetadataRequestsRefreshWhenSupported(t *testing.T) {
 	tests := []struct {
-		name          string
-		asScopes      string
-		asGrantTypes  string
-		expectedScope string
+		name string
+		// resourceScopes, asScopes and asGrantTypes are JSON arrays, omitted from the metadata when empty.
+		resourceScopes     string
+		asScopes           string
+		asGrantTypes       string
+		expectedScope      string
+		expectedGrantTypes []string
 	}{
 		{
-			name:          "offline_access and refresh_token supported",
-			asScopes:      `["openid","offline_access"]`,
-			asGrantTypes:  `["authorization_code","refresh_token"]`,
-			expectedScope: "openid offline_access",
+			name:               "offline_access and refresh_token supported",
+			resourceScopes:     `["openid"]`,
+			asScopes:           `["openid","offline_access"]`,
+			asGrantTypes:       `["authorization_code","refresh_token"]`,
+			expectedScope:      "openid offline_access",
+			expectedGrantTypes: []string{"authorization_code", "refresh_token"},
 		},
 		{
-			name:          "refresh_token not supported",
-			asScopes:      `["openid","offline_access"]`,
-			asGrantTypes:  `["authorization_code"]`,
-			expectedScope: "openid",
+			name:               "refresh_token not supported",
+			resourceScopes:     `["openid"]`,
+			asScopes:           `["openid","offline_access"]`,
+			asGrantTypes:       `["authorization_code"]`,
+			expectedScope:      "openid",
+			expectedGrantTypes: []string{"authorization_code"},
 		},
 		{
-			name:          "offline_access not supported",
-			asScopes:      `["openid"]`,
-			asGrantTypes:  `["authorization_code","refresh_token"]`,
-			expectedScope: "openid",
+			name:               "offline_access not supported",
+			resourceScopes:     `["openid"]`,
+			asScopes:           `["openid"]`,
+			asGrantTypes:       `["authorization_code","refresh_token"]`,
+			expectedScope:      "openid",
+			expectedGrantTypes: []string{"authorization_code", "refresh_token"},
 		},
+		{
+			// Microsoft Entra ID advertises offline_access but omits grant_types_supported.
+			name:               "offline_access supported and grant types omitted",
+			resourceScopes:     `["openid"]`,
+			asScopes:           `["openid","profile","email","offline_access"]`,
+			expectedScope:      "openid offline_access",
+			expectedGrantTypes: []string{"authorization_code", "refresh_token"},
+		},
+		{
+			name:               "offline_access not supported and grant types omitted",
+			resourceScopes:     `["openid"]`,
+			asScopes:           `["openid"]`,
+			expectedScope:      "openid",
+			expectedGrantTypes: []string{"authorization_code"},
+		},
+		{
+			// scopes_supported is only recommended (RFC 8414), so a minimal authorization server may omit it too.
+			name:               "offline_access requested by the resource and grant types omitted",
+			resourceScopes:     `["openid","offline_access"]`,
+			expectedScope:      "openid offline_access",
+			expectedGrantTypes: []string{"authorization_code", "refresh_token"},
+		},
+		{
+			name:               "offline_access already requested",
+			resourceScopes:     `["openid","offline_access"]`,
+			asScopes:           `["openid","offline_access"]`,
+			asGrantTypes:       `["authorization_code","refresh_token"]`,
+			expectedScope:      "openid offline_access",
+			expectedGrantTypes: []string{"authorization_code", "refresh_token"},
+		},
+		{
+			// Without a requested scope the server's default scopes apply, so offline_access is not added.
+			name:               "empty scope",
+			asScopes:           `["openid","offline_access"]`,
+			expectedGrantTypes: []string{"authorization_code", "refresh_token"},
+		},
+	}
+
+	optionalField := func(name, value string) string {
+		if value == "" {
+			return ""
+		}
+		return fmt.Sprintf(`,%q:%s`, name, value)
 	}
 
 	for _, tt := range tests {
@@ -221,14 +274,10 @@ func TestGetOAuthMetadataAddsOfflineAccessWhenRefreshSupported(t *testing.T) {
 					rw.Header().Set("WWW-Authenticate", fmt.Sprintf("Bearer resource_metadata=%q", serverURL+"/.well-known/oauth-protected-resource"))
 					http.Error(rw, "unauthorized", http.StatusUnauthorized)
 				case "/.well-known/oauth-protected-resource":
-					_ = json.NewEncoder(rw).Encode(map[string]any{
-						"resource":              serverURL,
-						"authorization_servers": []string{serverURL + "/issuer"},
-						"scopes_supported":      []string{"openid"},
-					})
+					_, _ = rw.Write(fmt.Appendf(nil, `{"resource":%q,"authorization_servers":[%q]%s}`, serverURL, serverURL+"/issuer", optionalField("scopes_supported", tt.resourceScopes)))
 				case "/.well-known/oauth-authorization-server/issuer":
 					rw.Header().Set("Content-Type", "application/json")
-					_, _ = rw.Write(fmt.Appendf(nil, `{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q,"registration_endpoint":%q,"response_types_supported":["code"],"scopes_supported":%s,"grant_types_supported":%s}`, serverURL+"/issuer", serverURL+"/authorize", serverURL+"/token", serverURL+"/register", tt.asScopes, tt.asGrantTypes))
+					_, _ = rw.Write(fmt.Appendf(nil, `{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q,"registration_endpoint":%q,"response_types_supported":["code"]%s%s}`, serverURL+"/issuer", serverURL+"/authorize", serverURL+"/token", serverURL+"/register", optionalField("scopes_supported", tt.asScopes), optionalField("grant_types_supported", tt.asGrantTypes)))
 				default:
 					http.NotFound(rw, req)
 				}
@@ -242,6 +291,7 @@ func TestGetOAuthMetadataAddsOfflineAccessWhenRefreshSupported(t *testing.T) {
 			var registration ClientRegistrationMetadata
 			require.NoError(t, json.Unmarshal(metadata.ClientRegistration, &registration))
 			require.Equal(t, tt.expectedScope, registration.Scope)
+			require.Equal(t, tt.expectedGrantTypes, registration.GrantTypes)
 		})
 	}
 }
@@ -604,9 +654,11 @@ func TestOAuthResourceMetadataURLs(t *testing.T) {
 
 func TestAuthServerMetadataToClientRegistrationFiltersGrantTypes(t *testing.T) {
 	tests := []struct {
-		name      string
-		supported []string
-		want      []string
+		name             string
+		supported        []string
+		advertisedScopes []string
+		requestedScope   string
+		want             []string
 	}{
 		{
 			name:      "keeps only authorization code and refresh token",
@@ -622,10 +674,34 @@ func TestAuthServerMetadataToClientRegistrationFiltersGrantTypes(t *testing.T) {
 			supported: []string{"refresh_token"},
 			want:      []string{"refresh_token"},
 		},
+		{
+			name:             "explicit list without refresh token ignores offline_access",
+			supported:        []string{"authorization_code"},
+			advertisedScopes: []string{"openid", "offline_access"},
+			requestedScope:   "openid offline_access",
+			want:             []string{"authorization_code"},
+		},
+		{
+			name: "defaults to authorization code when omitted",
+			want: []string{"authorization_code"},
+		},
+		{
+			name:             "adds refresh token when omitted and offline_access advertised",
+			advertisedScopes: []string{"openid", "offline_access"},
+			want:             []string{"authorization_code", "refresh_token"},
+		},
+		{
+			name:           "adds refresh token when omitted and offline_access requested",
+			requestedScope: "openid offline_access",
+			want:           []string{"authorization_code", "refresh_token"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			registration := AuthServerMetadataToClientRegistration(AuthorizationServerMetadata{GrantTypesSupported: tt.supported}, "", "", "")
+			registration := AuthServerMetadataToClientRegistration(AuthorizationServerMetadata{
+				GrantTypesSupported: tt.supported,
+				ScopesSupported:     tt.advertisedScopes,
+			}, "", "", tt.requestedScope)
 			require.Equal(t, tt.want, registration.GrantTypes)
 		})
 	}
@@ -1460,4 +1536,41 @@ func TestStorageBackedTokenSourceRetriesSaveAfterRotation(t *testing.T) {
 	require.Equal(t, 1, calls, "retry the save without consuming the old refresh token again")
 	require.Equal(t, 3, storage.setCalls)
 	require.Same(t, token, storage.lastToken)
+}
+
+// TestOAuthMetadataStatusCarriesEveryField guards the conversion shared by MCP server metadata sync and the
+// OAuth debugger: a dropped field would silently break CIMD or dynamic client registration. It fills every source
+// field by reflection, so a field added later to either struct fails here until the conversion handles it.
+func TestOAuthMetadataStatusCarriesEveryField(t *testing.T) {
+	// Source fields left out of the conversion on purpose, with the reason.
+	skipped := map[string]string{
+		"ResourceURL": "v1.OAuthMetadata has no field for it; the resource is still in ProtectedResourceMetadata",
+	}
+
+	var metadata OAuthMetadata
+	src := reflect.ValueOf(&metadata).Elem()
+	for i := range src.NumField() {
+		field := src.Field(i)
+		switch field.Kind() {
+		case reflect.String:
+			field.SetString("value-" + src.Type().Field(i).Name)
+		case reflect.Bool:
+			field.SetBool(true)
+		case reflect.Slice:
+			field.SetBytes([]byte(`{"field":"` + src.Type().Field(i).Name + `"}`))
+		default:
+			t.Fatalf("OAuthMetadata.%s has kind %s: teach this test to fill it", src.Type().Field(i).Name, field.Kind())
+		}
+	}
+	for name := range skipped {
+		_, ok := src.Type().FieldByName(name)
+		require.True(t, ok, "skipped field %s no longer exists on OAuthMetadata", name)
+	}
+
+	dst := reflect.ValueOf(OAuthMetadataStatus(metadata)).Elem()
+	require.Equal(t, src.NumField()-len(skipped), dst.NumField(),
+		"OAuthMetadata and v1.OAuthMetadata no longer match: convert the new field, or add it to skipped with the reason")
+	for i := range dst.NumField() {
+		require.False(t, dst.Field(i).IsZero(), "OAuthMetadataStatus does not set v1.OAuthMetadata.%s", dst.Type().Field(i).Name)
+	}
 }

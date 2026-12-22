@@ -116,8 +116,10 @@ type MCPServerStatus struct {
 	LastOAuthMetadataSync metav1.Time `json:"lastOAuthMetadataSync,omitzero"`
 	// LastRequestTime is the time of the last request to the server, in 15 minute granularity.
 	LastRequestTime metav1.Time `json:"lastRequestTime,omitzero"`
-	// Idle indicates whether the server is currently idle.
-	Idle bool `json:"idle,omitempty"`
+	// Idle is nil while the server is in use, false while idle shutdown is stopping it (or retrying a failed stop),
+	// and true once it is stopped. Watches are refused from the moment shutdown begins, so one that reconnects as
+	// the server stops can't start it again.
+	Idle *bool `json:"idle,omitempty"`
 }
 
 type OAuthMetadata struct {
@@ -250,9 +252,14 @@ func (s MCPServerSpec) IsMultiUser() bool {
 }
 
 // IsOwnedBy returns true if the given user created this server and it is not
-// an admin-deployed catalog server. Covers personal and workspace servers.
+// an admin-deployed catalog server. Covers personal and workspace servers, and the
+// dedicated component servers of a user's vMCP instance.
+//
+// A vMCP's shared component server is owned by no one: its UserID is only the vMCP's
+// creator, and treating them as its owner would let them reach every component, with
+// the vMCP's preconfigured OAuth, whatever their profiles grant.
 func (s MCPServerSpec) IsOwnedBy(userID string) bool {
-	return s.UserID == userID && !s.IsCatalogServer()
+	return s.UserID == userID && !s.IsCatalogServer() && s.VMCPID == ""
 }
 
 // IsCatalogServer returns true if this server is owned by a catalog (admin-deployed multi-user server).

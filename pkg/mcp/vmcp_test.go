@@ -13,6 +13,7 @@ import (
 	"github.com/obot-platform/mmmcp/config"
 	"github.com/obot-platform/obot/apiclient/types"
 	gatewaytypes "github.com/obot-platform/obot/pkg/gateway/types"
+	"github.com/obot-platform/obot/pkg/principal/principaltest"
 	"github.com/obot-platform/obot/pkg/storage"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	storagescheme "github.com/obot-platform/obot/pkg/storage/scheme"
@@ -50,6 +51,13 @@ type vmcpWatchNotifyingStorage struct {
 	watches chan kclient.ObjectList
 }
 
+// vmcpWatchTimeoutStorage records the timeout of each watch and ends it at once, as a controller that never answers
+// would end it.
+type vmcpWatchTimeoutStorage struct {
+	storage.Client
+	timeouts []int64
+}
+
 type vmcpServerConfigResult struct {
 	config ServerConfig
 	err    error
@@ -59,6 +67,13 @@ type vmcpServerConfigResult struct {
 type vmcpWatchFailingStorage struct {
 	storage.Client
 	err error
+}
+
+func (s *vmcpWatchTimeoutStorage) Watch(ctx context.Context, _ kclient.ObjectList, _ ...kclient.ListOption) (watch.Interface, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		s.timeouts = append(s.timeouts, int64(time.Until(deadline).Round(time.Second)/time.Second))
+	}
+	return watch.NewEmptyWatch(), nil
 }
 
 func TestRestrictComponentTools(t *testing.T) {
@@ -207,7 +222,7 @@ func TestRestrictComponentTools(t *testing.T) {
 func TestServerConfigForVMCPBuildsAggregateConfig(t *testing.T) {
 	const (
 		vmcpID = "vmcp1shared"
-		userID = "user-1"
+		userID = "1"
 	)
 	instanceID := "vmcpi1-shared-instance"
 	otherInstanceID := "vmcpi1-other-user-instance"
@@ -336,7 +351,7 @@ func TestServerConfigForVMCPBuildsAggregateConfig(t *testing.T) {
 		baseURL:        "https://obot.example.test",
 	}
 
-	serverConfig, err := manager.ServerConfigForVMCP(t.Context(), vmcpID, &kuser.DefaultInfo{UID: userID})
+	serverConfig, err := manager.ServerConfigForVMCP(t.Context(), vmcpID, principaltest.AsUser(&kuser.DefaultInfo{UID: userID}))
 	if err != nil {
 		t.Fatalf("ServerConfigForVMCP() error = %v", err)
 	}
@@ -568,7 +583,7 @@ func TestServerConfigForVMCPPersonalOwnership(t *testing.T) {
 				httpListenPort: vmcpTestListenPort,
 			}
 
-			serverConfig, err := manager.ServerConfigForVMCP(t.Context(), vmcpID, &kuser.DefaultInfo{UID: tt.userID})
+			serverConfig, err := manager.ServerConfigForVMCP(t.Context(), vmcpID, principaltest.AsUser(&kuser.DefaultInfo{UID: tt.userID}))
 			if err != nil {
 				t.Fatalf("ServerConfigForVMCP() error = %v", err)
 			}
@@ -610,7 +625,7 @@ func TestServerConfigForVMCPOmitsDisabledComponents(t *testing.T) {
 	}, vmcp, instance)
 	manager := &SessionManager{storageClient: newVMCPTestStorage(vmcp, instance, enabled, disabled, connection)}
 
-	cfg, err := manager.ServerConfigForVMCP(t.Context(), vmcp.Name, &kuser.DefaultInfo{UID: userID})
+	cfg, err := manager.ServerConfigForVMCP(t.Context(), vmcp.Name, principaltest.AsUser(&kuser.DefaultInfo{UID: userID}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -842,6 +857,34 @@ func TestServerConfigForVMCPOmitsSharedComponentWithoutConnection(t *testing.T) 
 	}
 }
 
+func TestServerConfigForVMCPReportsMissingUserConfiguration(t *testing.T) {
+	const userID = "1"
+	vmcp := &v1.VMCP{Name: "vmcp1missing", Namespace: system.DefaultNamespace, Spec: v1.VMCPSpec{Manifest: types.VMCPManifest{
+		Components: []types.VMCPComponent{{ID: "component", Name: "component"}},
+	}}}
+	server := vmcpComponentServer("ms1component", "", "", "component", "component", "https://component.example.com/mcp")
+	server.Spec.VMCPID = vmcp.Name
+	missing := []string{vmcpaccess.ConfigurationKey("component", "__url")}
+	instance := syncedVMCPInstance(&v1.VMCPInstance{
+		Name: "vmcpi1user", Namespace: system.DefaultNamespace,
+		Spec:   v1.VMCPInstanceSpec{UserID: userID, Manifest: types.VMCPInstanceManifest{VMCPID: vmcp.Name}},
+		Status: v1.VMCPInstanceStatus{MissingRequiredConfiguration: missing},
+	}, vmcp)
+	connection := syncedVMCPConnection(t, &v1.MCPServerInstance{
+		Name: "msi1component", Namespace: system.DefaultNamespace,
+		Spec: v1.MCPServerInstanceSpec{UserID: userID, VMCPInstanceID: instance.Name, VMCPComponentID: "component", MCPServerName: server.Name},
+	}, vmcp, instance)
+	manager := &SessionManager{storageClient: newVMCPTestStorage(vmcp, instance, server, connection)}
+
+	cfg, err := manager.ServerConfigForVMCP(t.Context(), vmcp.Name, &kuser.DefaultInfo{UID: userID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cfg.MissingUserConfiguration, missing) {
+		t.Fatalf("MissingUserConfiguration = %v, want %v", cfg.MissingUserConfiguration, missing)
+	}
+}
+
 func TestServerConfigForVMCPRejectsEmptyBeforeCreatingInstance(t *testing.T) {
 	vmcp := &v1.VMCP{
 		Name:      "vmcp1empty",
@@ -849,7 +892,7 @@ func TestServerConfigForVMCPRejectsEmptyBeforeCreatingInstance(t *testing.T) {
 	}
 	storage := newVMCPTestStorage(vmcp)
 	manager := &SessionManager{storageClient: storage}
-	if _, err := manager.ServerConfigForVMCP(t.Context(), vmcp.Name, &kuser.DefaultInfo{UID: "user"}); err == nil || !strings.Contains(err.Error(), "without components") {
+	if _, err := manager.ServerConfigForVMCP(t.Context(), vmcp.Name, principaltest.AsUser(&kuser.DefaultInfo{UID: "user"})); err == nil || !strings.Contains(err.Error(), "without components") {
 		t.Fatalf("expected empty VMCP connection error, got %v", err)
 	}
 	var instances v1.VMCPInstanceList
@@ -891,7 +934,7 @@ func TestServerConfigForVMCPChecksStaticOAuthStatusBeforeCreatingInstance(t *tes
 	}
 	storage := newVMCPTestStorage(vmcp)
 	manager := &SessionManager{storageClient: storage}
-	_, err := manager.ServerConfigForVMCP(t.Context(), vmcp.Name, &kuser.DefaultInfo{UID: "user"})
+	_, err := manager.ServerConfigForVMCP(t.Context(), vmcp.Name, principaltest.AsUser(&kuser.DefaultInfo{UID: "user"}))
 	if err == nil || !strings.Contains(err.Error(), "Salesforce requires administrator static OAuth configuration") {
 		t.Fatalf("expected static OAuth setup error, got %v", err)
 	}
@@ -939,7 +982,7 @@ func TestServerConfigForVMCPChecksStaticOAuthStatusBeforeCreatingInstance(t *tes
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	if _, err := manager.ServerConfigForVMCP(ctx, vmcp.Name, &kuser.DefaultInfo{UID: "user"}); err != nil {
+	if _, err := manager.ServerConfigForVMCP(ctx, vmcp.Name, principaltest.AsUser(&kuser.DefaultInfo{UID: "user"})); err != nil {
 		t.Fatalf("configured static OAuth credential was rejected with stale component status: %v", err)
 	}
 }
@@ -947,7 +990,7 @@ func TestServerConfigForVMCPChecksStaticOAuthStatusBeforeCreatingInstance(t *tes
 func TestServerConfigForVMCPCreatesGeneratedInstance(t *testing.T) {
 	const (
 		vmcpID = "vmcp1personal"
-		userID = "user-without-instance"
+		userID = "9"
 	)
 	vmcp := &v1.VMCP{
 		Name:      vmcpID,
@@ -994,7 +1037,7 @@ func TestServerConfigForVMCPCreatesGeneratedInstance(t *testing.T) {
 		httpListenPort: vmcpTestListenPort,
 	}
 
-	first, err := manager.ServerConfigForVMCP(t.Context(), vmcpID, &kuser.DefaultInfo{UID: userID})
+	first, err := manager.ServerConfigForVMCP(t.Context(), vmcpID, principaltest.AsUser(&kuser.DefaultInfo{UID: userID}))
 	if err != nil {
 		t.Fatalf("first ServerConfigForVMCP() error = %v", err)
 	}
@@ -1004,7 +1047,7 @@ func TestServerConfigForVMCPCreatesGeneratedInstance(t *testing.T) {
 	if first.ConfigHash != wantConfigHash {
 		t.Fatalf("configuration hash = %q, want controller revision %q", first.ConfigHash, wantConfigHash)
 	}
-	second, err := manager.ServerConfigForVMCP(t.Context(), vmcpID, &kuser.DefaultInfo{UID: userID})
+	second, err := manager.ServerConfigForVMCP(t.Context(), vmcpID, principaltest.AsUser(&kuser.DefaultInfo{UID: userID}))
 	if err != nil {
 		t.Fatalf("second ServerConfigForVMCP() error = %v", err)
 	}
@@ -1040,7 +1083,7 @@ func TestServerConfigForVMCPCreatesGeneratedInstance(t *testing.T) {
 func TestServerConfigForVMCPWaitsForComponentServer(t *testing.T) {
 	const (
 		vmcpID = "vmcp1notready"
-		userID = "user-1"
+		userID = "1"
 	)
 	instanceID := "vmcpi1-not-ready-instance"
 	vmcp := &v1.VMCP{
@@ -1106,7 +1149,7 @@ func TestServerConfigForVMCPWaitsForComponentServer(t *testing.T) {
 	}()
 	manager := &SessionManager{storageClient: signalingStorage}
 
-	serverConfig, err := manager.ServerConfigForVMCP(t.Context(), vmcpID, &kuser.DefaultInfo{UID: userID})
+	serverConfig, err := manager.ServerConfigForVMCP(t.Context(), vmcpID, principaltest.AsUser(&kuser.DefaultInfo{UID: userID}))
 	if err != nil {
 		t.Fatalf("ServerConfigForVMCP() error = %v", err)
 	}
@@ -1251,7 +1294,7 @@ func TestServerConfigForMultiUserVMCPUsesSharedServers(t *testing.T) {
 		}, vmcp, &v1.VMCPInstance{})); err != nil {
 			t.Fatal(err)
 		}
-		cfg, err := manager.ServerConfigForVMCP(t.Context(), vmcp.Name, &kuser.DefaultInfo{UID: userID})
+		cfg, err := manager.ServerConfigForVMCP(t.Context(), vmcp.Name, principaltest.AsUser(&kuser.DefaultInfo{UID: userID}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1331,7 +1374,7 @@ func TestValidateSecretBindingsVMCP(t *testing.T) {
 // performs for an instance, using its saved configuration annotation if any. Call
 // it after the vMCP's components and profiles are final.
 func syncedVMCPInstance(instance *v1.VMCPInstance, vmcp *v1.VMCP) *v1.VMCPInstance {
-	return syncedVMCPInstanceForUser(instance, vmcp, &kuser.DefaultInfo{UID: instance.Spec.UserID})
+	return syncedVMCPInstanceForUser(instance, vmcp, principaltest.AsUser(&kuser.DefaultInfo{UID: instance.Spec.UserID}))
 }
 
 // syncedVMCPInstanceForUser is syncedVMCPInstance for profiles that match on more
@@ -1403,7 +1446,7 @@ func TestServerConfigForVMCPWaitsForDedicatedComponentConfiguration(t *testing.T
 
 	result := make(chan vmcpServerConfigResult, 1)
 	go func() {
-		config, err := manager.ServerConfigForVMCP(t.Context(), vmcp.Name, &kuser.DefaultInfo{UID: userID})
+		config, err := manager.ServerConfigForVMCP(t.Context(), vmcp.Name, principaltest.AsUser(&kuser.DefaultInfo{UID: userID}))
 		result <- vmcpServerConfigResult{config: config, err: err}
 	}()
 
@@ -1452,7 +1495,7 @@ func TestServerConfigForVMCPWaitsForNewInstanceWithoutConfiguration(t *testing.T
 
 	result := make(chan vmcpServerConfigResult, 1)
 	go func() {
-		config, err := manager.ServerConfigForVMCP(t.Context(), vmcp.Name, &kuser.DefaultInfo{UID: userID})
+		config, err := manager.ServerConfigForVMCP(t.Context(), vmcp.Name, principaltest.AsUser(&kuser.DefaultInfo{UID: userID}))
 		result <- vmcpServerConfigResult{config: config, err: err}
 	}()
 
@@ -1470,6 +1513,32 @@ func TestServerConfigForVMCPWaitsForNewInstanceWithoutConfiguration(t *testing.T
 	case <-time.After(10 * time.Second):
 		t.Fatal("ServerConfigForVMCP did not return after the controller processed the instance")
 	}
+}
+
+func TestNewVMCPConnectionsWaitBrieflyForTheirFirstCheck(t *testing.T) {
+	const userID = "1"
+	vmcp := &v1.VMCP{Name: "vmcp1stuck", Namespace: system.DefaultNamespace, Spec: v1.VMCPSpec{
+		UserID:   userID,
+		Manifest: types.VMCPManifest{Components: []types.VMCPComponent{{ID: "gmail", Name: "Gmail", ForceSingleUser: true}}},
+	}}
+
+	// Creating a connection, as ingress does before forwarding a public request, waits as briefly as main does, so a
+	// stuck controller fails the first connect.
+	created := &vmcpWatchTimeoutStorage{Client: newVMCPTestStorage(vmcp)}
+	_, err := CreateVMCPConnection(t.Context(), created, vmcp, userID)
+	require.Error(t, err)
+	require.Equal(t, []int64{15}, created.timeouts)
+
+	// A connection that already exists keeps the longer wait for its configuration to sync.
+	instance := &v1.VMCPInstance{
+		Name:      "vmcpi1stuck",
+		Namespace: system.DefaultNamespace,
+		Spec:      v1.VMCPInstanceSpec{UserID: userID, Manifest: types.VMCPInstanceManifest{VMCPID: vmcp.Name}},
+	}
+	existing := &vmcpWatchTimeoutStorage{Client: newVMCPTestStorage(vmcp, instance)}
+	_, err = (&SessionManager{storageClient: existing}).ServerConfigForVMCP(t.Context(), vmcp.Name, principaltest.AsUser(&kuser.DefaultInfo{UID: userID}))
+	require.Error(t, err)
+	require.Equal(t, []int64{120}, existing.timeouts)
 }
 
 func TestServerConfigForVMCPWaitsForSharedConnectionConfiguration(t *testing.T) {
@@ -1496,7 +1565,7 @@ func TestServerConfigForVMCPWaitsForSharedConnectionConfiguration(t *testing.T) 
 
 	result := make(chan vmcpServerConfigResult, 1)
 	go func() {
-		config, err := manager.ServerConfigForVMCP(t.Context(), vmcp.Name, &kuser.DefaultInfo{UID: userID})
+		config, err := manager.ServerConfigForVMCP(t.Context(), vmcp.Name, principaltest.AsUser(&kuser.DefaultInfo{UID: userID}))
 		result <- vmcpServerConfigResult{config: config, err: err}
 	}()
 
@@ -1523,4 +1592,48 @@ func requireVMCPStillWaiting(t *testing.T, result <-chan vmcpServerConfigResult,
 		t.Fatalf("%s: config=%#v err=%v", msg, got.config, got.err)
 	case <-time.After(250 * time.Millisecond):
 	}
+}
+
+func TestGitOpsVMCPRejectsConnectionAfterCatalogEntryDeletion(t *testing.T) {
+	vmcp := &v1.VMCP{
+		Name:      "vmcp1missing",
+		Namespace: system.DefaultNamespace,
+		Spec: v1.VMCPSpec{
+			SourceURL: "https://example.com/catalog",
+			Manifest: types.VMCPManifest{
+				Components: []types.VMCPComponent{
+					{
+						ID:                      "first",
+						Name:                    "First",
+						MCPServerCatalogEntryID: "first",
+					},
+					{
+						ID:                      "second",
+						Name:                    "Second",
+						MCPServerCatalogEntryID: "second",
+					},
+				},
+			},
+		},
+		Status: v1.VMCPStatus{Components: []v1.VMCPComponentStatus{
+			{Name: "First"},
+			{Name: "Second", SourceMissing: true},
+		}},
+	}
+	storage := newVMCPTestStorage(vmcp)
+	manager := &SessionManager{storageClient: storage}
+
+	caller := principaltest.AsUser(&kuser.DefaultInfo{UID: "user"})
+	_, err := manager.ServerConfigForVMCP(t.Context(), vmcp.Name, caller)
+	require.ErrorContains(t, err, "vMCP is unavailable because a catalog entry it uses is missing")
+	_, err = CreateVMCPConnection(t.Context(), storage, vmcp, caller.GetUID())
+	require.ErrorContains(t, err, "vMCP is unavailable because a catalog entry it uses is missing")
+
+	var instances v1.VMCPInstanceList
+	require.NoError(t, storage.List(t.Context(), &instances))
+	require.Empty(t, instances.Items)
+
+	// UI-managed vMCPs keep serving their snapshot.
+	vmcp.Spec.SourceURL = ""
+	require.NoError(t, checkVMCPComponentSources(vmcp))
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	nahbackend "github.com/obot-platform/nah/pkg/backend"
+	"github.com/obot-platform/obot/pkg/agentdelegation"
 	"github.com/obot-platform/obot/pkg/gateway/db"
 	"github.com/obot-platform/obot/pkg/gateway/types"
 	"github.com/obot-platform/obot/pkg/mcptrigger"
@@ -94,6 +95,11 @@ type Client struct {
 	lockGates sync.Map
 	// startOnce keeps StartCleanups from starting the cleanups more than once.
 	startOnce sync.Once
+	// mcpOAuthRefreshLocks serialize, within the process, the refreshes of each shared MCP OAuth grant, and
+	// mcpOAuthRefreshHoldersSlot bounds how many hold a database connection at once (WithMCPOAuthRefreshLock).
+	mcpOAuthRefreshLocks       keyedLocks
+	mcpOAuthRefreshHoldersOnce sync.Once
+	mcpOAuthRefreshHoldersSlot chan struct{}
 }
 
 func New(ctx context.Context, db *db.DB, storageClient kclient.Client, encryptionConfig *encryptionconfig.EncryptionConfiguration, controllerBackend nahbackend.Trigger, auditLogPersistenceInterval time.Duration, auditLogBatchSize, auditLogRetentionDays, llmAuditLogRetentionDays, deviceScanRetentionDays int, llmAuditEnabled bool) *Client {
@@ -136,14 +142,15 @@ func New(ctx context.Context, db *db.DB, storageClient kclient.Client, encryptio
 		c.mcpOAuthTokenTrigger = mcptrigger.OwningServerTrigger(storageClient, controllerBackend)
 	}
 	go c.runAPIKeyCacheCleanup(ctx)
-	go c.runUserLifecycleEventDelivery(ctx)
+	go c.runLifecycleEventDelivery(ctx)
 	return c
 }
 
 // StartCleanups starts the loops that delete expired and retained data from the database. Only one replica needs to
 // run them, so the controller starts them once this replica is elected leader. Calling it again does nothing.
-// Egress audit logs are kept for egressAuditLogRetentionDays, or forever when it's 0.
-func (c *Client) StartCleanups(ctx context.Context, entitlements EntitlementProvider, egressAuditLogRetentionDays int) {
+// Egress audit logs are kept for egressAuditLogRetentionDays, or forever when it's 0. delegationCleanup removes what
+// users set up through agents whose delegations were revoked, when removing it at revocation failed.
+func (c *Client) StartCleanups(ctx context.Context, entitlements EntitlementProvider, egressAuditLogRetentionDays int, delegationCleanup agentdelegation.Cleanup) {
 	c.startOnce.Do(func() {
 		go c.runPendingStateCleanup(ctx)
 		go c.runTokenCleanup(ctx)
@@ -151,7 +158,9 @@ func (c *Client) StartCleanups(ctx context.Context, entitlements EntitlementProv
 		go c.runDeviceScanCleanup(ctx, c.deviceScanRetentionDays)
 		go c.runEgressAuditCleanup(ctx, egressAuditLogRetentionDays)
 		go c.runLocalAuthSessionCleanup(ctx)
+		go c.runRecoveryCleanup(ctx)
 		go c.runSCIMGroupDeletionMarkExpiry(ctx)
+		go c.runAgentDelegationCleanups(ctx, delegationCleanup)
 	})
 }
 

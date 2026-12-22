@@ -8,8 +8,8 @@
 	import TabLayout, { type TabView } from '$lib/components/TabLayout.svelte';
 	import SkillAccessPolicyForm from '$lib/components/admin/SkillAccessPolicyForm.svelte';
 	import IconButton from '$lib/components/primitives/IconButton.svelte';
-	import { PAGE_TRANSITION_DURATION } from '$lib/constants.js';
 	import { HttpError, parseErrorContent } from '$lib/errors.js';
+	import { completeSave, formOutcome } from '$lib/form.svelte';
 	import { m } from '$lib/i18n';
 	import { AdminService, type Skill } from '$lib/services';
 	import type {
@@ -17,7 +17,7 @@
 		SkillAccessPolicy,
 		SkillRepository
 	} from '$lib/services/admin/types';
-	import { errors, profile } from '$lib/stores';
+	import { notifications, profile } from '$lib/stores';
 	import {
 		clearUrlParams,
 		getTableUrlParamsFilters,
@@ -31,7 +31,7 @@
 	import { Info, Plus, TriangleAlert, X } from '@lucide/svelte';
 	import { onDestroy, untrack } from 'svelte';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-	import { fly, slide } from 'svelte/transition';
+	import { slide } from 'svelte/transition';
 
 	type RepositoryCredentialType = 'none' | 'shared' | 'token';
 
@@ -57,7 +57,6 @@
 			selectedView === 'access-policies' &&
 			page.url.searchParams.has('new')
 	);
-	const duration = PAGE_TRANSITION_DURATION;
 	let layoutTitle = $derived(creating ? m.skills_create_access_policy() : m.skills_title());
 	let views = $derived.by(() => {
 		const items: TabView[] = [{ label: m.skills_title(), value: 'skills', content: skillsView }];
@@ -231,7 +230,7 @@
 					if (err instanceof HttpError && err.statusCode === 402) {
 						showLicenseError = true;
 					} else {
-						errors.append(m.skills_sync_failed({ error: String(err) }));
+						notifications.add(m.skills_sync_failed({ error: String(err) }));
 					}
 					clearSyncInterval(id);
 					syncing.delete(id);
@@ -246,7 +245,7 @@
 			await AdminService.refreshSkillRepository(id);
 			pollTillSyncComplete(id);
 		} catch (err) {
-			errors.append(m.skills_refresh_failed({ error: String(err) }));
+			notifications.add(m.skills_refresh_failed({ error: String(err) }));
 			syncing.delete(id);
 		}
 	}
@@ -299,8 +298,11 @@
 	}
 
 	function navigateToCreated(policy: SkillAccessPolicy) {
-		clearUrlParams(['new']);
-		goto(`/skills/access-policies/${policy.id}`, { replaceState: false });
+		completeSave({
+			created: true,
+			message: formOutcome(policy.displayName, policy.id).created,
+			href: `/skills/access-policies/${policy.id}`
+		});
 	}
 
 	onDestroy(() => {
@@ -316,7 +318,7 @@
 
 {#if creating}
 	<Layout title={layoutTitle} showBackButton onBackButtonClick={closeCreateScreen}>
-		<div class="h-full w-full" in:fly|global={{ x: 100, delay: duration, duration }}>
+		<div class="h-full w-full">
 			<SkillAccessPolicyForm onCreate={navigateToCreated} readonly={isAdminReadonly} />
 		</div>
 	</Layout>
@@ -422,7 +424,7 @@
 			if (error instanceof HttpError && error.statusCode === 402) {
 				showLicenseError = true;
 			} else {
-				errors.append(m.skills_delete_sources_failed({ error: String(error) }));
+				notifications.add(m.skills_delete_sources_failed({ error: String(error) }));
 			}
 		} finally {
 			deletingSources = undefined;

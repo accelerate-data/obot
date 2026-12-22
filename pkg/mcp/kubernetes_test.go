@@ -391,8 +391,8 @@ func TestK8sObjects_DoesNotCreateShimContainer(t *testing.T) {
 	}
 }
 
-func TestK8sObjects_RemoteAndVMCPCreateNoObjects(t *testing.T) {
-	for _, runtime := range []types.Runtime{types.RuntimeRemote, types.RuntimeVMCP} {
+func TestK8sObjects_RuntimesWithoutDeploymentsCreateNoObjects(t *testing.T) {
+	for _, runtime := range []types.Runtime{types.RuntimeRemote, types.RuntimeVMCP, types.RuntimeBuiltin} {
 		t.Run(string(runtime), func(t *testing.T) {
 			k := newTestKubernetesBackend(t)
 
@@ -427,6 +427,7 @@ func TestK8sObjects_UVXAndNPXUseMMMCP(t *testing.T) {
 				Command:              strings.ToLower(string(runtime)),
 				Args:                 []string{"example"},
 				Env:                  []string{"TOKEN=secret"},
+				StartupTimeout:       2 * time.Minute,
 			})
 			if err != nil {
 				t.Fatalf("k8sObjects() error = %v", err)
@@ -457,7 +458,7 @@ func TestK8sObjects_UVXAndNPXUseMMMCP(t *testing.T) {
 			if err != nil {
 				t.Fatalf("generated mmmcp config is invalid: %v\n%s", err, data)
 			}
-			if len(cfg.Servers) != 1 || cfg.Servers[0].Command != strings.ToLower(string(runtime)) || strings.Join(cfg.Servers[0].Args, " ") != "example" || cfg.Servers[0].Env["TOKEN"] != "secret" {
+			if len(cfg.Servers) != 1 || cfg.Servers[0].Command != strings.ToLower(string(runtime)) || strings.Join(cfg.Servers[0].Args, " ") != "example" || cfg.Servers[0].Env["TOKEN"] != "secret" || cfg.Servers[0].Timeout != 2*time.Minute {
 				t.Fatalf("unexpected mmmcp config: %#v", cfg)
 			}
 		})
@@ -1087,8 +1088,10 @@ func TestUpdatedMCPPodName_SucceededPodFailsImmediately(t *testing.T) {
 			}
 
 			watcher := watch.NewFake()
+			// Copy before the client builder, which writes to the objects it is given, runs alongside the goroutine.
+			added := deployment.DeepCopy()
 			go func() {
-				watcher.Add(deployment.DeepCopy())
+				watcher.Add(added)
 				watcher.Stop()
 			}()
 
@@ -1103,10 +1106,10 @@ func TestUpdatedMCPPodName_SucceededPodFailsImmediately(t *testing.T) {
 				mcpNamespace: "obot-mcp",
 			}
 
-			_, err := k.updatedMCPPodName(t.Context(), "http://mcp.example.com", "test-server", ServerConfig{
+			_, _, err := k.updatedMCPPodName(t.Context(), "http://mcp.example.com", "test-server", ServerConfig{
 				Runtime:        types.RuntimeRemote,
 				StartupTimeout: time.Second,
-			}, "")
+			}, "", "")
 			if !errors.Is(err, ErrHealthCheckTimeout) {
 				t.Fatalf("updatedMCPPodName() error = %v, want %v", err, ErrHealthCheckTimeout)
 			}
@@ -1176,10 +1179,10 @@ func TestUpdatedMCPPodName_ContainerStartupDeadlineExceeded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 
-	_, err := k.updatedMCPPodName(ctx, "http://mcp.example.com", "test-server", ServerConfig{
+	_, _, err := k.updatedMCPPodName(ctx, "http://mcp.example.com", "test-server", ServerConfig{
 		Runtime:        types.RuntimeRemote,
 		StartupTimeout: time.Second,
-	}, "")
+	}, "", "")
 	if !errors.Is(err, ErrHealthCheckTimeout) {
 		t.Fatalf("updatedMCPPodName() error = %v, want %v", err, ErrHealthCheckTimeout)
 	}

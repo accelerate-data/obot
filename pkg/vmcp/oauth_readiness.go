@@ -48,6 +48,10 @@ func LockOAuthCredentials(ctx context.Context, credentials *gateway.Client, read
 func lockOAuthCredentials(ctx context.Context, credentials *gateway.Client, reader kclient.Reader, namespace string, components []types.VMCPComponent, requireSource, catalogHeld bool) (func(), error) {
 	var required []types.VMCPComponent
 	for _, component := range components {
+		// A snapshot without a catalog entry has no static credential reference to check.
+		if component.MCPServerCatalogEntryID == "" && component.OAuthCredentialID == "" {
+			continue
+		}
 		if StaticOAuthCredentialReference(component.CatalogEntry.Manifest, component.MCPServerCatalogEntryID) != "" {
 			required = append(required, component)
 		}

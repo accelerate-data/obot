@@ -199,7 +199,7 @@ func TestFailedClearRefreshCannotResurrectAfterSuccessfulRetry(t *testing.T) {
 	}
 	config := &oauth2.Config{ClientID: "client-1", ClientSecret: "secret-1"}
 	if err := gateway.ReplaceMCPOAuthTokenWithCatalogCredentialGenerationFence(
-		t.Context(), "user-1", mcpID, mcpURL, "", entryName, "generation-1", config,
+		t.Context(), "user-1", mcpID, mcpURL, "", "", entryName, "generation-1", config,
 		&oauth2.Token{AccessToken: "active-access", RefreshToken: "active-refresh"},
 	); err != nil {
 		t.Fatalf("seed active token: %v", err)
@@ -224,11 +224,11 @@ func TestFailedClearRefreshCannotResurrectAfterSuccessfulRetry(t *testing.T) {
 	if err := handler.DeleteOAuthCredentials(failedRequest); err == nil {
 		t.Fatal("first Clear succeeded despite target list failure")
 	}
-	if _, err := gateway.GetMCPOAuthToken(t.Context(), "user-1", mcpID, mcpURL); err != nil {
+	if _, err := gateway.GetMCPOAuthToken(t.Context(), "user-1", mcpID, mcpURL, ""); err != nil {
 		t.Fatalf("failed Clear removed active token before retry: %v", err)
 	}
 
-	store := mcp.NewGlobalTokenStore(gateway).ForUserAndMCP("user-1", mcpID, mcpURL)
+	store := mcp.NewGlobalTokenStore(gateway).ForUserAndMCP("user-1", mcpID, mcpURL, "")
 	if _, _, err := store.GetTokenConfig(t.Context()); err != nil {
 		t.Fatalf("refresh after failed Clear: %v", err)
 	}
@@ -248,7 +248,7 @@ func TestFailedClearRefreshCannotResurrectAfterSuccessfulRetry(t *testing.T) {
 	if err := <-refreshResult; !errors.Is(err, gatewayclient.ErrMCPOAuthCatalogCredentialChanged) {
 		t.Fatalf("in-flight refresh write error = %v, want credential changed", err)
 	}
-	if _, err := gateway.GetMCPOAuthToken(t.Context(), "user-1", mcpID, mcpURL); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if _, err := gateway.GetMCPOAuthToken(t.Context(), "user-1", mcpID, mcpURL, ""); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("legacy token resurrected after successful Clear retry: %v", err)
 	}
 }

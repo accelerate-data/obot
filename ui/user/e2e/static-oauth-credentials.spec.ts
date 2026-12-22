@@ -188,7 +188,9 @@ test('static OAuth modal tests exact credentials, expires proof, saves, and clea
 	await expect(dialog).toBeVisible();
 	const recover = dialog.getByRole('button', { name: 'Replace Credentials' });
 	await expect(recover).toBeDisabled();
-	await expect(dialog.getByText(/ambiguous save failure/)).toBeVisible();
+	await expect(
+		dialog.locator('.notification-error').getByText(/ambiguous save failure/)
+	).toBeVisible();
 	const retrySavePopupPromise = page.waitForEvent('popup');
 	await testCredentials.click();
 	const retrySavePopup = await retrySavePopupPromise;
@@ -224,7 +226,9 @@ test('static OAuth modal tests exact credentials, expires proof, saves, and clea
 	await confirm.getByRole('button', { name: "Yes, I'm sure" }).click();
 	await expect(confirm).not.toBeVisible();
 	await expect(dialog).toBeVisible();
-	await expect(dialog.getByText(/OAuth application changed/)).toBeVisible();
+	await expect(
+		dialog.locator('.notification-error').getByText(/OAuth application changed/)
+	).toBeVisible();
 	expect(cleared).toBe(false);
 
 	await dialog.getByRole('button', { name: 'Clear Credentials' }).click();

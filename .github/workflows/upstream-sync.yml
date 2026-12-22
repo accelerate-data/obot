@@ -21,6 +21,7 @@ env:
 
 jobs:
   sync:
+    if: github.repository == 'accelerate-data/obot'
     runs-on: ubuntu-latest
 
     steps:

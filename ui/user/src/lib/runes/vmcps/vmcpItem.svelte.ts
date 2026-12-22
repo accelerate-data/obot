@@ -5,11 +5,11 @@ import {
 	isCatalogSyncedVMcp,
 	vmcpHasUserAllowedConfiguration,
 	vmcpInstanceNeedsUserConfiguration,
+	vmcpHasMissingCatalogEntry,
 	vmcpNeedsAdminConfiguration,
 	vmcpNeedsUpdate
 } from '$lib/services/vmcps/utils';
-import { errors, profile, vmcpInstances } from '$lib/stores';
-import { success } from '$lib/stores/success';
+import { notifications, profile, vmcpInstances } from '$lib/stores';
 import { hasAccessWithinSubjects } from '$lib/subjectResolver';
 import { poll } from '$lib/utils';
 import { SvelteSet } from 'svelte/reactivity';
@@ -41,7 +41,11 @@ export function vmcpItemContext(vmcp: VMCP) {
 	const isCreator = Boolean(vmcp.userID && profile.current.id === vmcp.userID);
 	const canUpdate = Boolean(profile.current.isAdmin?.() || isCreator);
 	const canDelete = canUpdate && !isCatalogSyncedVMcp(vmcp);
+	// The server refuses every connection to a catalog-synced vMCP whose catalog entry is missing, and reports it even to
+	// users it hides the component from.
+	const unavailable = Boolean(vmcp.status?.sourceMissing);
 	const canConnect =
+		!unavailable &&
 		(vmcp.components?.length ?? 0) > 0 &&
 		(!vmcp.userID
 			? hasAccessWithinSubjects(vmcp.profiles?.flatMap((p) => p.subjects) ?? [], profile.current)
@@ -60,7 +64,11 @@ export function vmcpItemContext(vmcp: VMCP) {
 		canDelete,
 		canUpdate,
 		canConnect,
+		unavailable,
 		needsUpdate: vmcpNeedsUpdate(vmcp),
+		// Only catalog sync can restore a catalog-synced vMCP's missing entry, so it is explained
+		// rather than offered as an update.
+		missingCatalogEntry: isCatalogSyncedVMcp(vmcp) && vmcpHasMissingCatalogEntry(vmcp),
 		needsAdminConfiguration: vmcpNeedsAdminConfiguration(vmcp),
 		myInstances,
 		connected: myInstances.length > 0,
@@ -78,9 +86,9 @@ export function vmcpIsUpdating(vmcpId: string) {
 	return vmcpActionProgress.updatingIds.has(vmcpId);
 }
 
-export function vmcpIsDisconnecting(vmcpId: string, instanceIds: string[]) {
+export function vmcpIsDisconnecting(instanceIds: string[]) {
 	const ids = vmcpActionProgress.disconnectingIds;
-	return ids.has(vmcpId) || instanceIds.some((instanceId) => ids.has(instanceId));
+	return instanceIds.some((instanceId) => ids.has(instanceId));
 }
 
 async function disconnectInstance(instanceID: string) {
@@ -89,7 +97,7 @@ async function disconnectInstance(instanceID: string) {
 		await UserService.deleteVMCPInstance(instanceID);
 		vmcpInstances.remove(instanceID);
 	} catch {
-		errors.append(m.vmcps_failed_to_disconnect());
+		notifications.add(m.vmcps_failed_to_disconnect());
 	} finally {
 		vmcpActionProgress.disconnectingIds.delete(instanceID);
 	}
@@ -100,13 +108,11 @@ export async function resetVMcpConnection(
 	toggle: (open?: boolean) => void,
 	openSelectInstance?: OpenSelectInstance
 ) {
-	const { myInstances, connected } = vmcpItemContext(vmcp);
-	if (openSelectInstance && connected && myInstances.length > 0) {
-		if (myInstances.length === 1) {
-			await disconnectInstance(myInstances[0].id);
-			toggle(false);
-			return;
-		}
+	const { myInstances } = vmcpItemContext(vmcp);
+	if (myInstances.length === 1) {
+		await disconnectInstance(myInstances[0].id);
+		toggle(false);
+	} else if (myInstances.length > 1 && openSelectInstance) {
 		openSelectInstance(
 			myInstances,
 			(instance) => {
@@ -114,18 +120,6 @@ export async function resetVMcpConnection(
 			},
 			m.vmcps_select_connection_to_disconnect()
 		);
-		toggle(false);
-		return;
-	}
-
-	if (!startAction(vmcpActionProgress.disconnectingIds, vmcp.id)) {
-		toggle(false);
-		return;
-	}
-	try {
-		await new Promise((resolve) => setTimeout(resolve, 1000));
-	} finally {
-		vmcpActionProgress.disconnectingIds.delete(vmcp.id);
 		toggle(false);
 	}
 }
@@ -150,11 +144,11 @@ export async function updateVMcp(
 		);
 		if (isCancelled?.() || !updated || vmcpNeedsUpdate(updated)) return;
 		onUpdated?.(updated);
-		success.add(m.vmcps_updated_named({ name }));
+		notifications.add(m.vmcps_updated_named({ name }), 'success');
 	} catch (err) {
 		// One toast that says why, like the plan not having room for the update.
 		if (!isCancelled?.()) {
-			errors.append(httpErrorReason(err) ?? m.vmcps_failed_to_update());
+			notifications.add(httpErrorReason(err) ?? m.vmcps_failed_to_update());
 		}
 	} finally {
 		vmcpActionProgress.updatingIds.delete(vmcp.id);

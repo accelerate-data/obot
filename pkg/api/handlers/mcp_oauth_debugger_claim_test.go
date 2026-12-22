@@ -126,22 +126,24 @@ func TestExchangeOAuthDebuggerTokenRoutesThroughTheClaim(t *testing.T) {
 	calls := map[string]bool{}
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != "ExchangeOAuthDebuggerToken" {
+		if !ok || fn.Name.Name != "exchangeOAuthDebuggerToken" {
 			continue
 		}
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			if call, ok := n.(*ast.CallExpr); ok {
-				if ident, ok := call.Fun.(*ast.Ident); ok {
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+					calls[sel.Sel.Name] = true
+				} else if ident, ok := call.Fun.(*ast.Ident); ok {
 					calls[ident.Name] = true
 				}
 			}
 			return true
 		})
 	}
-	if !calls["claimAndExchangeOAuthDebuggerToken"] {
-		t.Fatal("ExchangeOAuthDebuggerToken no longer calls claimAndExchangeOAuthDebuggerToken")
+	if !calls["ClaimMCPOAuthPendingState"] {
+		t.Fatal("exchangeOAuthDebuggerToken no longer claims the pending state before exchange")
 	}
 	if calls["exchangeAndPersistOAuthDebuggerToken"] {
-		t.Fatal("ExchangeOAuthDebuggerToken exchanges the code without claiming the state")
+		t.Fatal("exchangeOAuthDebuggerToken exchanges the code without claiming the state")
 	}
 }
