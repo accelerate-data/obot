@@ -167,3 +167,90 @@ func TestEnsureServerIsDeployedAsksForMissingVMCPConfiguration(t *testing.T) {
 		})
 	}
 }
+
+func TestEnsureServerIsDeployedKeepsReadyVMCPComponentsWhenASiblingNeedsConfiguration(t *testing.T) {
+	const userID = "42"
+	vmcp := &v1.VMCP{
+		Name:      "vmcp1partial",
+		Namespace: system.DefaultNamespace,
+		Spec: v1.VMCPSpec{
+			UserID: userID,
+			Manifest: types.VMCPManifest{
+				Components: []types.VMCPComponent{
+					{
+						ID:              "needsInput",
+						Name:            "Needs Input",
+						ForceSingleUser: true,
+						Configuration:   []types.VMCPConfigurationPolicy{{Key: "TOKEN", Policy: types.VMCPConfigurationPolicyUserAllowed}},
+						CatalogEntry:    types.MCPServerCatalogEntrySnapshot{Manifest: types.MCPServerCatalogEntryManifest{Runtime: types.RuntimeRemote, Config: []types.MCPConfig{{Key: "TOKEN", Required: true, Usage: types.Header}}}},
+					},
+					{ID: "ready", Name: "Ready", ForceSingleUser: true},
+				},
+				Profiles: []types.VMCPProfile{{
+					Subjects:    []types.Subject{{Type: types.SubjectTypeSelector, ID: "*"}},
+					Permissions: types.VMCPProfilePermissions{AllowAllComponents: true},
+				}},
+			},
+		},
+	}
+	instance := &v1.VMCPInstance{
+		Name:      "vmcpi1partial",
+		Namespace: system.DefaultNamespace,
+		Spec: v1.VMCPInstanceSpec{
+			UserID:   userID,
+			Manifest: types.VMCPInstanceManifest{VMCPID: vmcp.Name},
+		},
+	}
+	enabled := vmcpconfig.EnabledComponents(&user.DefaultInfo{UID: userID}, *vmcp, vmcpconfig.ComponentsForInstance(*vmcp, *instance))
+	instance.Status.ConfigurationCheckHash = vmcpconfig.ConfigurationCheckHash(enabled, "")
+	instance.Status.MissingRequiredConfiguration = []string{vmcpconfig.ConfigurationKey("needsInput", "TOKEN")}
+	ready := &v1.MCPServer{
+		Name:      "ms1ready",
+		Namespace: system.DefaultNamespace,
+		Spec: v1.MCPServerSpec{
+			UserID:          userID,
+			VMCPInstanceID:  instance.Name,
+			VMCPComponentID: "ready",
+			Manifest: types.MCPServerManifest{
+				Runtime:      types.RuntimeRemote,
+				RemoteConfig: &types.RemoteRuntimeConfig{URL: "https://ready.example.test/mcp"},
+			},
+		},
+	}
+	storage := &vmcpInitialEventsClient{WithWatch: fake.NewClientBuilder().
+		WithScheme(scheme.Scheme).
+		WithObjects(vmcp, instance, ready).
+		WithIndex(&v1.VMCP{}, "spec.legacySlug", func(obj kclient.Object) []string { return []string{obj.(*v1.VMCP).Spec.LegacySlug} }).
+		WithIndex(&v1.VMCPInstance{}, "spec.legacySlug", func(obj kclient.Object) []string { return []string{obj.(*v1.VMCPInstance).Spec.LegacySlug} }).
+		WithIndex(&v1.VMCPInstance{}, "spec.userID", func(obj kclient.Object) []string { return []string{obj.(*v1.VMCPInstance).Spec.UserID} }).
+		WithIndex(&v1.VMCPInstance{}, "spec.manifest.vmcpID", func(obj kclient.Object) []string { return []string{obj.(*v1.VMCPInstance).Spec.Manifest.VMCPID} }).
+		WithIndex(&v1.MCPServer{}, "spec.vmcpID", func(obj kclient.Object) []string { return []string{obj.(*v1.MCPServer).Spec.VMCPID} }).
+		WithIndex(&v1.MCPServer{}, "spec.vmcpInstanceID", func(obj kclient.Object) []string { return []string{obj.(*v1.MCPServer).Spec.VMCPInstanceID} }).
+		WithIndex(&v1.MCPServerInstance{}, "spec.vmcpInstanceID", func(obj kclient.Object) []string { return []string{obj.(*v1.MCPServerInstance).Spec.VMCPInstanceID} }).
+		Build()}
+	gateway := newLocalAgentAuditLogTestGatewayClient(t)
+	manager, err := mcp.NewSessionManager(t.Context(), false, false, mcp.NewGlobalTokenStore(gateway), nil, "https://obot.example", 8080,
+		mcp.Options{MCPRuntimeBackend: mcp.RuntimeBackendKubernetes, MCPNamespace: "mcp"}, nil,
+		&rest.Config{Host: "http://kubernetes.invalid"}, storage, storage, storage, gateway, system.DefaultNamespace, nil, nil, nil)
+	require.NoError(t, err)
+
+	request := httptest.NewRequest(http.MethodPost, "https://obot.example/mcp-connect/"+instance.Name, nil)
+	request.SetPathValue("mcp_id", instance.Name)
+	recorder := httptest.NewRecorder()
+	req := api.Context{
+		Request:        request,
+		ResponseWriter: recorder,
+		APIBaseURL:     "https://obot.example/api",
+		Storage:        storage,
+		GatewayClient:  gateway,
+		User:           &user.DefaultInfo{UID: userID, Groups: []string{types.GroupAuthenticated}},
+	}
+
+	serverConfig, err := (&Handler{mcpSessionManager: manager}).ensureServerIsDeployed(req)
+	require.NoError(t, err)
+	require.Equal(t, types.RuntimeVMCP, serverConfig.Runtime)
+	require.Empty(t, serverConfig.MissingUserConfiguration)
+	require.Len(t, serverConfig.Components, 1)
+	require.Equal(t, "Ready", serverConfig.Components[0].DisplayName)
+	require.Empty(t, recorder.Body.String())
+}

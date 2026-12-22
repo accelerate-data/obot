@@ -693,6 +693,9 @@ func TestServerConfigForVMCPKeepsReadyComponentsWhenOneNeedsConfiguration(t *tes
 	if cfg.Components[0].Name != server.Name || cfg.Components[0].MCPServerInstanceID != connection.Name {
 		t.Fatalf("component = %#v, want server %q and connection %q", cfg.Components[0], server.Name, connection.Name)
 	}
+	if len(cfg.MissingUserConfiguration) != 0 {
+		t.Fatalf("MissingUserConfiguration = %v, want none: the unconfigured component is omitted, not blocking", cfg.MissingUserConfiguration)
+	}
 
 	// "needsInput" is a per-user deployment, so classifying it out is what keeps its
 	// dedicated server from being waited on at all. Without that, a second server
