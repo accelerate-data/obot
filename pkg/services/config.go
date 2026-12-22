@@ -468,6 +468,7 @@ func New(ctx context.Context, config Config) (*Services, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to bootstrap OTel SDK: %w", err)
 	}
+	setLogrusSlogMirrorEnabled(!otel.LogsExported())
 
 	devPort, config := configureDevMode(config)
 

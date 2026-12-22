@@ -20,7 +20,8 @@ import (
 )
 
 type Otel struct {
-	shutdown []func(context.Context) error
+	shutdown     []func(context.Context) error
+	logsExported bool
 }
 
 func (s *Otel) Shutdown(ctx context.Context) error {
@@ -29,6 +30,12 @@ func (s *Otel) Shutdown(ctx context.Context) error {
 		err = errors.Join(err, fn(ctx))
 	}
 	return err
+}
+
+// LogsExported reports whether a real OTel log exporter is installed. When it
+// is, logrus records go to OTLP and must not also be mirrored to stdout.
+func (s *Otel) LogsExported() bool {
+	return s.logsExported
 }
 
 // NewOtel bootstraps the OpenTelemetry pipeline using the autoexport package.
@@ -77,24 +84,28 @@ func New(ctx context.Context) (o *Otel, err error) {
 	otel.SetMeterProvider(meterProvider)
 
 	// Set up logger provider.
-	loggerProvider, err := newLoggerProvider(ctx, resource, exportEnabled)
+	loggerProvider, logsExported, err := newLoggerProvider(ctx, resource, exportEnabled)
 	if err != nil {
 		return
 	}
 	o.shutdown = append(o.shutdown, loggerProvider.Shutdown)
+	o.logsExported = logsExported
 	otel.SetLoggerProvider(loggerProvider)
 
-	// Bridge logrus into the provider. Every obot log goes through
-	// logrus.StandardLogger() (see logger/log.go), but a LoggerProvider on its
-	// own exports nothing: without a hook the process emits zero OTLP log
-	// records even with OTEL_LOGS_EXPORTER=otlp set, and obot's logs reach a
-	// backend only where something tails container stdout. Entries logged with
-	// a context carry that context's span, so trace/log correlation works for
-	// request-scoped logs.
-	logrus.AddHook(otellogrus.NewHook(
-		"github.com/obot-platform/obot",
-		otellogrus.WithLoggerProvider(loggerProvider),
-	))
+	// Bridge logrus into the provider only when a real exporter is installed. A
+	// LoggerProvider on its own exports nothing: without a hook the process
+	// emits zero OTLP log records even with OTEL_LOGS_EXPORTER=otlp set.
+	// Application logs use slog (see logger/log.go), not logrus; logrus carries
+	// dependency logs (nah, kinm, gorm) and HTTP access logs. Entries logged
+	// with a context carry that context's span, so trace/log correlation works
+	// for request-scoped logs. When no exporter is installed, services leaves
+	// the logrus-to-slog mirror on so these records keep reaching stdout.
+	if logsExported {
+		logrus.AddHook(otellogrus.NewHook(
+			"github.com/obot-platform/obot",
+			otellogrus.WithLoggerProvider(loggerProvider),
+		))
+	}
 
 	return
 }
@@ -156,21 +167,21 @@ func newMeterProvider(ctx context.Context, resource *resource.Resource, exportEn
 	return metric.NewMeterProvider(providerOpts...), nil
 }
 
-func newLoggerProvider(ctx context.Context, resource *resource.Resource, exportEnabled bool) (*log.LoggerProvider, error) {
+func newLoggerProvider(ctx context.Context, resource *resource.Resource, exportEnabled bool) (*log.LoggerProvider, bool, error) {
 	providerOpts := []log.LoggerProviderOption{log.WithResource(resource)}
 
 	if !exportEnabled {
-		return log.NewLoggerProvider(providerOpts...), nil
+		return log.NewLoggerProvider(providerOpts...), false, nil
 	}
 
 	exporter, err := autoexport.NewLogExporter(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if autoexport.IsNoneLogExporter(exporter) {
-		return log.NewLoggerProvider(providerOpts...), nil
+		return log.NewLoggerProvider(providerOpts...), false, nil
 	}
 
 	providerOpts = append(providerOpts, log.WithProcessor(log.NewBatchProcessor(exporter)))
-	return log.NewLoggerProvider(providerOpts...), nil
+	return log.NewLoggerProvider(providerOpts...), true, nil
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -23,6 +24,19 @@ type slogAdapter struct{}
 
 // slogHook re-emits every logrus entry through slog.
 type slogHook struct{}
+
+// logrusSlogMirrorEnabled gates the logrus-to-slog mirror. It is on by default
+// so logrus records still reach stdout when no OTel log exporter is installed;
+// services.New turns it off when OTel exports logrus records directly.
+var logrusSlogMirrorEnabled atomic.Bool
+
+func init() {
+	logrusSlogMirrorEnabled.Store(true)
+}
+
+func setLogrusSlogMirrorEnabled(enabled bool) {
+	logrusSlogMirrorEnabled.Store(enabled)
+}
 
 // SetupLogBridges routes the loggers dependencies use into the current slog
 // default. It must run after the slog handler is installed - logr captures the
@@ -48,6 +62,7 @@ func SetupLogBridges() {
 	logrus.SetLevel(logrus.TraceLevel)
 	logrus.SetReportCaller(true)
 	logrus.AddHook(slogHook{})
+	setLogrusSlogMirrorEnabled(true)
 }
 
 func (slogAdapter) Infof(msg string, args ...any)  { logf(slog.LevelInfo, msg, args...) }
@@ -77,6 +92,10 @@ func logf(level slog.Level, msg string, args ...any) {
 func (slogHook) Levels() []logrus.Level { return logrus.AllLevels }
 
 func (slogHook) Fire(entry *logrus.Entry) error {
+	if !logrusSlogMirrorEnabled.Load() {
+		return nil
+	}
+
 	var level slog.Level
 	switch entry.Level {
 	case logrus.TraceLevel, logrus.DebugLevel:
