@@ -121,12 +121,13 @@ func (sm *SessionManager) serverConfigForVMCP(ctx context.Context, vmcp *v1.VMCP
 
 	// Components disabled for the user are omitted entirely, so users never need
 	// to configure or authenticate servers they cannot use.
-	configuredComponents := vmcpaccess.EnabledComponents(user, *vmcp, vmcpaccess.ComponentsForInstance(*vmcp, *instance))
+	enabledComponents := vmcpaccess.EnabledComponents(user, *vmcp, vmcpaccess.ComponentsForInstance(*vmcp, *instance))
+	configuredComponents := enabledComponents
 	if !principal.IsAgent(user) {
 		// A component that still needs a userAllowed input cannot resolve, so classify
 		// it out before the waits below: an unconfigured component must not cost this
 		// connection the full readiness timeout, nor block the components that are ready.
-		configuredComponents = vmcpaccess.ConfiguredComponents(configuredComponents, instance.Status.MissingRequiredConfiguration)
+		configuredComponents = vmcpaccess.ConfiguredComponents(enabledComponents, instance.Status.MissingRequiredConfiguration)
 	}
 
 	// The vMCP's preconfigured OAuth for these components, in their order, which every caller's connections to them
@@ -340,9 +341,29 @@ func (sm *SessionManager) serverConfigForVMCP(ctx context.Context, vmcp *v1.VMCP
 	}
 	// waitForVMCPInstanceConfiguration ensured this status reflects the user's saved values. An agent never supplies
 	// configuration: its readiness, checked above, refuses it any value that users enter, so it is never asked to.
+	// Components classified out for a missing userAllowed input are omitted from the aggregate, so their missing keys
+	// must not make the gateway refuse the whole connection: the remaining components are ready to serve.
 	var missingUserConfiguration []string
 	if !principal.IsAgent(user) {
-		missingUserConfiguration = slices.Clone(instance.Status.MissingRequiredConfiguration)
+		enabledIDs := make(map[string]struct{}, len(enabledComponents))
+		for _, component := range enabledComponents {
+			enabledIDs[component.ID] = struct{}{}
+		}
+		configuredIDs := make(map[string]struct{}, len(configuredComponents))
+		for _, component := range configuredComponents {
+			configuredIDs[component.ID] = struct{}{}
+		}
+		for _, key := range instance.Status.MissingRequiredConfiguration {
+			componentID, _, ok := vmcpaccess.ParseConfigurationKey(key)
+			if ok {
+				_, enabled := enabledIDs[componentID]
+				_, configured := configuredIDs[componentID]
+				if enabled && !configured {
+					continue
+				}
+			}
+			missingUserConfiguration = append(missingUserConfiguration, key)
+		}
 	}
 	return ServerConfig{
 		Runtime:                  types.RuntimeVMCP,
