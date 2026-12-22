@@ -135,7 +135,7 @@ func TestDeleteOAuthCredentialsReturnsServerTokenPurgeFailure(t *testing.T) {
 		if triggered[instance.Name] != 1 {
 			t.Fatalf("cleanup did not attempt every matching instance: %#v", triggered)
 		}
-		if _, err := gateway.GetMCPOAuthToken(t.Context(), instance.Spec.UserID, instance.Name, entry.Spec.Manifest.RemoteConfig.FixedURL); !errors.Is(err, gorm.ErrRecordNotFound) {
+		if _, err := gateway.GetMCPOAuthToken(t.Context(), instance.Spec.UserID, instance.Name, entry.Spec.Manifest.RemoteConfig.FixedURL, ""); !errors.Is(err, gorm.ErrRecordNotFound) {
 			t.Fatalf("token for %s remained after partial cleanup failure: %v", instance.Name, err)
 		}
 	}
@@ -178,7 +178,7 @@ func TestDeleteOAuthCredentialsRetryAfterTriggerFailureRetriesNotification(t *te
 	if purgeAttempts != 2 {
 		t.Fatalf("token purge attempts = %d, want both Clear attempts", purgeAttempts)
 	}
-	if _, err := gateway.GetMCPOAuthToken(t.Context(), instance.Spec.UserID, instance.Name, entry.Spec.Manifest.RemoteConfig.FixedURL); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if _, err := gateway.GetMCPOAuthToken(t.Context(), instance.Spec.UserID, instance.Name, entry.Spec.Manifest.RemoteConfig.FixedURL, ""); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("user token remained after retry: %v", err)
 	}
 }

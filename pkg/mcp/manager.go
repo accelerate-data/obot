@@ -18,6 +18,7 @@ import (
 	"github.com/obot-platform/obot/pkg/system"
 	"github.com/obot-platform/obot/pkg/tunnel"
 	"github.com/obot-platform/obot/pkg/utils"
+	vmcpaccess "github.com/obot-platform/obot/pkg/vmcp"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/kubernetes"
@@ -107,7 +108,10 @@ type SessionManager struct {
 	remoteURLValidationConfig RemoteMCPURLValidationConfig
 	resourceMaximums          ResourceMaximums
 	storageClient             kclient.WithWatch
-	gatewayClient             *gateway.Client
+	// storageCache reads Obot's storage from the controllers' cache, so that lookups made on every request to a vMCP
+	// component never reach storage. Without one, they read storageClient.
+	storageCache  kclient.Reader
+	gatewayClient *gateway.Client
 	// localCachedClient reads from the local router's cache, so lookups made on
 	// every request, such as resolving secret bindings, never reach the API server.
 	localCachedClient         kclient.Client
@@ -118,8 +122,16 @@ type SessionManager struct {
 	// vmcpComponentTimeout bounds each per-component readiness wait on a vMCP
 	// connect. Zero uses the wait package default.
 	vmcpComponentTimeout time.Duration
+	// egressOnce builds egressTransports on first use, once the address policy is final.
+	egressOnce       sync.Once
+	egressTransports *egressTransports
 
 	webhookHelper *WebhookHelper
+
+	// preconfiguredOAuth holds the preconfigured OAuth grants of vMCPs, which agents' connections to vMCP components use,
+	// and which decide, with the configuration the vMCP fixes, whether an agent can connect to a vMCP
+	// (vmcpaccess.AgentReadiness). Without it, agents use no OAuth token at all, and cannot connect to a vMCP.
+	preconfiguredOAuth *vmcpaccess.PreconfiguredOAuthStore
 }
 
 type RemoteMCPURLValidationConfig struct {
@@ -137,7 +149,7 @@ func (c RemoteMCPURLValidationConfig) SafeHTTPOptions() safehttp.Options {
 	}
 }
 
-func NewSessionManager(ctx context.Context, authEnabled, devMode bool, globalTokenStore GlobalTokenStore, tokenService *persistent.TokenService, baseURL string, httpListenPort int, opts Options, webhookHelper *WebhookHelper, localK8sConfig *rest.Config, client, cachedClient, obotStorageClient kclient.WithWatch, gatewayClient *gateway.Client, obotNamespace string, tunnelManager *tunnel.Manager) (*SessionManager, error) {
+func NewSessionManager(ctx context.Context, authEnabled, devMode bool, globalTokenStore GlobalTokenStore, tokenService *persistent.TokenService, baseURL string, httpListenPort int, opts Options, webhookHelper *WebhookHelper, localK8sConfig *rest.Config, client, cachedClient, obotStorageClient kclient.WithWatch, gatewayClient *gateway.Client, obotNamespace string, tunnelManager *tunnel.Manager, preconfiguredOAuth *vmcpaccess.PreconfiguredOAuthStore, storageCache kclient.Reader) (*SessionManager, error) {
 	var backend backend
 	resourceMaximums, err := ParseResourceMaximums(opts)
 	if err != nil {
@@ -207,6 +219,7 @@ func NewSessionManager(ctx context.Context, authEnabled, devMode bool, globalTok
 	}
 
 	sm := &SessionManager{
+		preconfiguredOAuth:        preconfiguredOAuth,
 		devMode:                   devMode,
 		webhookHelper:             webhookHelper,
 		tokenService:              tokenService,
@@ -217,6 +230,7 @@ func NewSessionManager(ctx context.Context, authEnabled, devMode bool, globalTok
 		httpListenPort:            httpListenPort,
 		resourceMaximums:          resourceMaximums,
 		storageClient:             obotStorageClient,
+		storageCache:              storageCache,
 		gatewayClient:             gatewayClient,
 		localCachedClient:         cachedClient,
 		obotNamespace:             obotNamespace,
@@ -324,6 +338,7 @@ func (sm *SessionManager) Close() {
 	sm.contextLock.Unlock()
 
 	defer func() {
+		sm.egress().closeIdleConnections()
 		sm.cancel()
 		sm.contextLock.Lock()
 		sm.sessionCtx = nil
@@ -387,7 +402,15 @@ func (sm *SessionManager) CloseClientInstance(server ServerConfig, clientScope s
 
 // LaunchServer will ensure that the server is deployed
 func (sm *SessionManager) LaunchServer(ctx context.Context, serverConfig ServerConfig) (ServerConfig, error) {
-	return sm.ensureDeployment(ctx, serverConfig)
+	return sm.ensureDeployment(ctx, serverConfig, true)
+}
+
+// LaunchServerForProxy is LaunchServer for a request the caller proxies to the returned configuration at once,
+// through a client from HTTPClientForServer. That client enforces the remote MCP URL policy on the addresses it
+// dials, so this skips LaunchServer's own resolution of a remote server's URL, which would add DNS lookups to
+// every request.
+func (sm *SessionManager) LaunchServerForProxy(ctx context.Context, serverConfig ServerConfig) (ServerConfig, error) {
+	return sm.ensureDeployment(ctx, serverConfig, false)
 }
 
 // ShutdownServer will close the connections to the MCP server and remove all of the resources.
@@ -442,13 +465,13 @@ func (sm *SessionManager) RestartServerDeployment(ctx context.Context, server Se
 	return sm.backend.restartServer(ctx, server)
 }
 
-func (sm *SessionManager) ensureDeployment(ctx context.Context, server ServerConfig) (ServerConfig, error) {
+func (sm *SessionManager) ensureDeployment(ctx context.Context, server ServerConfig, validateRemoteURL bool) (ServerConfig, error) {
 	if server.Runtime == types.RuntimeRemote {
 		if server.URL == "" {
 			return ServerConfig{}, fmt.Errorf("MCP server %s needs to update its URL", server.MCPServerDisplayName)
 		}
 
-		if server.TunnelName == "" {
+		if validateRemoteURL && server.TunnelName == "" {
 			if err := ValidateRemoteMCPURL(ctx, server.URL, sm.RemoteMCPURLValidationConfig()); err != nil {
 				return ServerConfig{}, err
 			}
@@ -494,7 +517,7 @@ func ValidateRemoteMCPURL(ctx context.Context, rawURL string, config RemoteMCPUR
 
 	hostname := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if !config.AllowLocalhostMCP && (hostname == "localhost" || strings.HasSuffix(hostname, ".localhost")) {
-		return fmt.Errorf("MCP server URL must not be a localhost URL: %s", rawURL)
+		return BlockedURLError(rawURL, "loopback")
 	}
 
 	// LookupHost handles literal IP addresses and hostnames consistently.
@@ -512,17 +535,32 @@ func ValidateRemoteMCPURL(ctx context.Context, rawURL string, config RemoteMCPUR
 		}
 
 		if !config.AllowLocalhostMCP && safehttp.IsLoopback(ip) {
-			return fmt.Errorf("MCP server URL must not be a localhost URL: %s", rawURL)
+			return BlockedURLError(rawURL, "loopback")
 		}
 		if !config.AllowPrivateIPMCP && safehttp.IsPrivate(ip) {
-			return fmt.Errorf("MCP server URL must not resolve to a private IP address: %s", rawURL)
+			return BlockedURLError(rawURL, "private")
 		}
 		if !config.AllowLinkLocalMCP && safehttp.IsLinkLocal(ip) {
-			return fmt.Errorf("MCP server URL must not resolve to a link-local address: %s", rawURL)
+			return BlockedURLError(rawURL, "link-local")
 		}
 	}
 
 	return nil
+}
+
+// BlockedURLError says why the address policy refuses rawURL, given the reason of a safehttp.BlockedAddressError. It
+// never names the address the URL resolved to: callers can set remote URLs, and must not learn from a refusal what
+// internal hostnames resolve to.
+func BlockedURLError(rawURL, reason string) error {
+	switch reason {
+	case "loopback", "unspecified":
+		return fmt.Errorf("MCP server URL must not be a localhost URL: %s", rawURL)
+	case "private":
+		return fmt.Errorf("MCP server URL must not resolve to a private IP address: %s", rawURL)
+	default:
+		// Link-local and cloud metadata addresses.
+		return fmt.Errorf("MCP server URL must not resolve to a link-local address: %s", rawURL)
+	}
 }
 
 func serverID(server ServerConfig) string {
@@ -534,6 +572,8 @@ func serverID(server ServerConfig) string {
 	server.PassthroughHeaderValues = nil
 	// The Webhooks are handled dynamically and are not part of the server ID.
 	server.Webhooks = nil
+	// Nor is the OAuth grant a connection uses, which is per caller.
+	server.OAuthGrant = nil
 	// Attribution selection is applied by the gateway, without changing the deployment.
 	server.InjectObotHeaders = nil
 

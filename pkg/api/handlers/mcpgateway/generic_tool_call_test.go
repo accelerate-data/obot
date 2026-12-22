@@ -34,7 +34,7 @@ func TestGenericToolCallUsesUnderlyingPolicyAndAuditIdentity(t *testing.T) {
 	upstream := httptest.NewServer(gomcp.NewStreamableHTTPHandler(func(*http.Request) *gomcp.Server { return server }, nil))
 	defer upstream.Close()
 
-	handler, err := NewHandler(t.Context(), nil, nil, nil, nil, "", "", "", nil, nil, nil)
+	handler, err := NewHandler(t.Context(), nil, nil, nil, nil, "", "", "", nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +361,7 @@ func TestHookProcessorRejectsCaseVariantFieldNames(t *testing.T) {
 }
 
 func TestGenericToolCallInvalidArgumentsAreAudited(t *testing.T) {
-	handler, err := NewHandler(t.Context(), nil, nil, nil, nil, "", "", "", nil, nil, nil)
+	handler, err := NewHandler(t.Context(), nil, nil, nil, nil, "", "", "", nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -420,7 +420,7 @@ func TestGenericToolCallGzipDiscoveryFailureKeepsRequestIDAndAudit(t *testing.T)
 	}))
 	defer upstream.Close()
 
-	handler, err := NewHandler(t.Context(), nil, nil, nil, nil, "", "", "", nil, nil, nil)
+	handler, err := NewHandler(t.Context(), nil, nil, nil, nil, "", "", "", nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -626,7 +626,7 @@ func TestGenericToolCallDiscoveryAuthorizationReturnsObotChallenge(t *testing.T)
 	}))
 	defer upstream.Close()
 
-	handler, err := NewHandler(t.Context(), nil, nil, nil, nil, "", "", "", nil, nil, nil)
+	handler, err := NewHandler(t.Context(), nil, nil, nil, nil, "", "", "", nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -734,7 +734,8 @@ func TestGenericToolCallColdDiscoveryReceivesAttribution(t *testing.T) {
 		}
 		mcpHandler.ServeHTTP(w, r)
 	}))
-	defer upstream.Close()
+	// Cleanups run last first, so the handlers close their watch streams before the upstream waits for them to end.
+	t.Cleanup(upstream.Close)
 	cfg := obotmcp.MMMCPConfig(obotmcp.ServerConfig{
 		Runtime:    types.RuntimeVMCP,
 		ToolSearch: true,
@@ -745,7 +746,7 @@ func TestGenericToolCallColdDiscoveryReceivesAttribution(t *testing.T) {
 	}, nil)
 	newHandler := func() *Handler {
 		t.Helper()
-		handler, err := NewHandler(t.Context(), nil, nil, nil, nil, "", "", "", nil, nil, nil)
+		handler, err := NewHandler(t.Context(), nil, nil, nil, nil, "", "", "", nil, nil, nil, nil)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, handler.Close()) })
 		return handler

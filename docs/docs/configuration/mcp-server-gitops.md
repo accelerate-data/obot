@@ -179,7 +179,7 @@ components:
 
 With `toolSearch: true`, clients discover tools through `search_tools` and invoke them through `call_tool`. See [Tool search](../mcp-gateway/server-types.md#tool-search) for client behavior and access controls.
 
-Each component's `mcpServerCatalogEntryKey` names an entry's `entryKey` in the same source. To refer to an entry in another source of the same catalog, use `sourceID::entryKey`, where `sourceID` is the source URL without `http://` or `https://` and trailing slashes. Catalog entries used as vMCP components therefore need an `entryKey`. A vMCP can be in its own file or in a YAML/JSON list alongside entries.
+Each component's `mcpServerCatalogEntryKey` names an entry's `entryKey` in the same source. To refer to an entry in another source of the same catalog, use `sourceID::entryKey`, where `sourceID` is the source URL without `http://` or `https://` and trailing slashes. Git-sourced entries referenced by key need an `entryKey`. A vMCP can be in its own file or in a YAML/JSON list alongside entries. To have a coding agent look up these references and the user and group IDs for profiles, see [Author Git catalogs with an agent](./gitops-agent-workflow.md).
 
 For example, to reference `entryKey: search` from the catalog source `https://github.com/example/shared-catalog/`:
 
@@ -189,6 +189,48 @@ components:
     id: search-component
     mcpServerCatalogEntryKey: github.com/example/shared-catalog::search
 ```
+
+To reference an existing catalog entry by its Obot ID, use the reserved source
+ID `obot`. On the catalog entry details page, the copy icon next to the entry
+name copies the full `obot::<id>` value. The ID is also the last segment of the
+details URL (`/mcp-servers/c/<id>`) and the entry's `id` in the API.
+
+:::warning
+An `obot::` reference can name any entry in an Obot catalog, including other
+catalogs, and no access check applies. Anyone who can push to a catalog source
+can therefore expose those entries, with their OAuth configuration, to the
+users in the vMCP's profiles. When an `obot::` entry's URL template pins a
+domain, as in `https://${REGION}.api.example.com/mcp`, values a vMCP fixes in
+Git cannot change that domain unless they match one of the entry's options. A
+sync reports such a value as a sync error and keeps the vMCP as last deployed,
+or does not create it. A template whose whole host is a variable, such as `https://${HOST}/mcp` or
+`${BASE_URL}/mcp`, lets committers send the entry's static configuration and
+OAuth credentials to any host. Committers can also set the entry's other
+configuration. Only add sources whose committers you trust with the entries'
+secrets. Entries in Power User
+workspaces cannot be referenced, nor can entries removed from Git that Obot
+keeps only for running servers.
+:::
+
+```yaml
+components:
+  - id: internal-search
+    mcpServerCatalogEntryKey: obot::default-internal-search-k7q9m
+```
+
+On successful sync, the vMCP adopts the latest valid entry configuration, even
+if its Git definition has not changed. Catalogs sync hourly or when refreshed, so
+an entry edit reaches the vMCP at the next sync. If a referenced entry can't be
+resolved or no longer validates, or the update is refused for any other reason,
+the vMCP stays exactly as last synced, including its components, profiles, and
+tool access, until a sync succeeds. Access changes in Git, such as removing a
+user from a profile, therefore wait for the whole update to succeed. The reason
+appears in the catalog source's sync errors, except for an entry outside the
+supported Obot version range, which is skipped without an error. If a component
+is behind its entry, the vMCP shows **Update Available**, but it can't be
+updated from the UI.
+If a referenced catalog entry is deleted, the vMCP stops serving and retains its
+configuration for repair, and admins see **Catalog Entry Missing** on it.
 
 Every component must have a nonblank `id`. If a profile uses `allowedComponents`, use that ID as the map key. Keep component IDs stable across updates so saved configuration stays associated with the same component. When adopting an [orphaned vMCP](#migrating-git-synced-composites-to-vmcps), use its existing component IDs.
 
@@ -201,7 +243,8 @@ components:
     name: Search
     mcpServerCatalogEntryKey: search
 profiles:
-  - name: everyone
+  - id: everyone
+    name: everyone
     subjects:
       - type: selector
         id: "*"
@@ -210,6 +253,8 @@ profiles:
         search-component:
           allowedTools: null # Allow all enabled tools for this component.
 ```
+
+Give each profile an explicit `id` (1–63 lowercase letters, digits and hyphens, starting and ending with a letter or digit). Without one, sync derives the ID from the vMCP and profile names, so renaming the profile makes it a new profile, which audit records name by its new ID. The `selector` subject `*` names every Obot user and no agent. A profile applies to an [agent](../security/agent-identities.md) only if it names the agent by ID (`type: agent`, `id: "7"`). Agent IDs belong to one Obot deployment, and `obot mcp validate-catalog` checks only their form, not that the agents exist. An agent can be named in several profiles of a vMCP and gets their union, as a user does. See [Catalog-synced vMCPs](../mcp-gateway/agent-setup.md#catalog-vmcps). [Preconfigured OAuth](../mcp-gateway/server-types.md#preconfigured-oauth) for a synced vMCP's remote components isn't part of the YAML: an administrator sets it on the vMCP in Obot, and syncs keep it.
 
 A component's `configuration` sets a policy for each of its entry's configuration fields: `fixed`, `userAllowed`, or `prohibited`. A `fixed` field can use `secretBinding` instead of a clear-text `value` so Obot reads the value from a Kubernetes Secret when the component server starts:
 
@@ -762,13 +807,13 @@ The command generates definitions for every vMCP it can, even when some vMCPs ca
 Either every orphaned vMCP from that source has already been adopted, or the URL doesn't match the source the composites were synced from. Check the URL on the **Git Source URLs** tab, including any branch path.
 
 **`Skipping vMCP "<name>": ...`**
-A catalog vMCP can only reference catalog entries that are synced from a Git source and have an `entryKey`. Fix the cause shown in the message, then run the command again:
+The generator references only catalog entries that are synced from a Git source and have an `entryKey`. Fix the cause shown in the message, then run the command again:
 
 | Message ends with | Fix |
 |-------------------|-----|
 | `which has no entryKey; add an entryKey to that entry so the vMCP can reference it` | Add an `entryKey` to that entry in its source, sync the catalog, and run the command again. |
 | `which is no longer a source of catalog "default"; sync the catalog and generate the YAML again` | The entry still reports a source URL that the catalog no longer uses. Sync the catalog and run the command again. |
-| `which is not synced from a catalog source` | The component uses an entry created in the Obot UI. Move that entry into a Git source, or keep managing this vMCP in Obot. |
+| `which is not synced from a catalog source` | The component uses an entry created in the Obot UI. Move that entry into a Git source, write the vMCP's definition yourself with an [`obot::<id>` reference](#vmcp-definitions) to the entry, or keep managing this vMCP in Obot. |
 | `uses multi-user MCP server ...` or `which no longer exists` | There is no catalog entry the definition can reference. Keep managing this vMCP in Obot. |
 
 **Sync reports `component catalog entry "<sourceID>::<entryKey>" was not found`**

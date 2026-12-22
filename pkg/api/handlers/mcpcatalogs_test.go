@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -56,6 +57,48 @@ func TestAcceptCatalogEntryOwnership(t *testing.T) {
 	assert.Empty(t, entry.Spec.Manifest.MaxObotVersion)
 	assert.False(t, entry.Spec.Detached)
 	assert.Equal(t, "true", entry.Annotations["example.com/keep"])
+}
+
+// TestAcceptEntryOwnershipRefusesARequiredTunnel checks that ownership of a detached entry that requires a tunnel is
+// refused: an editable entry cannot keep the requirement, and dropping it would let its private URL be reached directly.
+func TestAcceptEntryOwnershipRefusesARequiredTunnel(t *testing.T) {
+	entry := &v1.MCPServerCatalogEntry{
+		Name:      "entry-1",
+		Namespace: system.DefaultNamespace,
+		Spec: v1.MCPServerCatalogEntrySpec{
+			MCPCatalogName: "catalog-1",
+			Detached:       true,
+			SourceURL:      "https://github.com/example/catalog",
+			Manifest: types.MCPServerCatalogEntryManifest{
+				EntryKey: "inventory",
+				Runtime:  types.RuntimeRemote,
+				RemoteConfig: &types.RemoteCatalogConfig{
+					FixedURL:       "http://10.0.0.5/mcp",
+					TunnelRequired: true,
+				},
+			},
+		},
+	}
+	storage := newFakeStorage(t, &v1.MCPCatalog{Name: "catalog-1", Namespace: system.DefaultNamespace}, entry)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/mcp-catalogs/catalog-1/entries/entry-1/accept-ownership", nil)
+	req.SetPathValue("catalog_id", "catalog-1")
+	req.SetPathValue("entry_id", "entry-1")
+	err := (&MCPCatalogHandler{}).AcceptEntryOwnership(api.Context{
+		ResponseWriter: httptest.NewRecorder(),
+		Request:        req,
+		Storage:        storage,
+	})
+	var httpErr *types.ErrHTTP
+	require.ErrorAs(t, err, &httpErr)
+	assert.Equal(t, http.StatusBadRequest, httpErr.Code)
+	assert.Contains(t, httpErr.Message, "tunnelRequired")
+
+	var stored v1.MCPServerCatalogEntry
+	require.NoError(t, storage.Get(t.Context(), kclient.ObjectKeyFromObject(entry), &stored))
+	assert.True(t, stored.Spec.Detached)
+	assert.False(t, stored.Spec.Editable)
+	assert.Equal(t, "inventory", stored.Spec.Manifest.EntryKey)
 }
 
 func (f *fakeCapacityInfoProvider) GetCapacityInfo(context.Context) (types.MCPCapacityInfo, error) {
@@ -578,4 +621,55 @@ func TestPrepareTempServerConfigRejectsUnknownOption(t *testing.T) {
 	require.ErrorAs(t, err, &httpErr)
 	require.Equal(t, http.StatusBadRequest, httpErr.Code)
 	require.Contains(t, httpErr.Message, "not one of the configured options")
+}
+
+// TestGenerateToolPreviewsUsesEffectiveManifest checks that both preview endpoints check the entry's tunnel assignment
+// first: an invalid assignment is the caller's to fix, while a check that could not be made is not.
+func TestGenerateToolPreviewsUsesEffectiveManifest(t *testing.T) {
+	endpoints := map[string]func(*MCPCatalogHandler, api.Context) error{
+		"tool previews": (*MCPCatalogHandler).GenerateToolPreviews,
+		"OAuth URL":     (*MCPCatalogHandler).GenerateToolPreviewsOAuthURL,
+	}
+	tests := []struct {
+		name       string
+		fixedURL   string
+		failRead   bool
+		wantStatus int
+	}{
+		{
+			name:       "invalid assignment",
+			fixedURL:   "https://2.2.2.2/mcp",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:     "assignment cannot be checked",
+			fixedURL: "https://1.1.1.1/mcp",
+			failRead: true,
+		},
+	}
+	for endpoint, call := range endpoints {
+		for _, tt := range tests {
+			t.Run(endpoint+"/"+tt.name, func(t *testing.T) {
+				storage := newTunnelAssignmentStorage(t, tt.fixedURL)
+				storage.fail = tt.failRead
+				req, _ := catalogEntryRequest(t, storage, nil, http.MethodPost, "/api/mcp-catalogs/catalog/entries/entry0/generate-tool-previews?dryRun=true", map[string]any{}, map[string]string{
+					"catalog_id": "catalog",
+					"entry_id":   "entry0",
+				})
+
+				err := call(&MCPCatalogHandler{}, req)
+
+				require.Error(t, err)
+				httpErr, ok := errors.AsType[*types.ErrHTTP](err)
+				if tt.wantStatus != 0 {
+					require.True(t, ok, "error = %v", err)
+					require.Equal(t, tt.wantStatus, httpErr.Code)
+					require.Contains(t, httpErr.Message, "tunnel assignment")
+					return
+				}
+				require.ErrorContains(t, err, "storage unavailable")
+				require.False(t, ok && httpErr.Code == http.StatusBadRequest, "error = %v", err)
+			})
+		}
+	}
 }

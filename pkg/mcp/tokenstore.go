@@ -4,18 +4,52 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	gateway "github.com/obot-platform/obot/pkg/gateway/client"
+	gatewaytypes "github.com/obot-platform/obot/pkg/gateway/types"
+	"github.com/obot-platform/obot/pkg/principal"
 	"github.com/obot-platform/obot/pkg/safehttp"
 	"golang.org/x/oauth2"
 	"gorm.io/gorm"
 )
 
+const (
+	// sharedGrantRefreshTimeout bounds waiting for, and holding, the refresh lock of a vMCP's preconfigured OAuth grant.
+	sharedGrantRefreshTimeout = time.Minute
+	// sharedGrantProviderTimeout bounds the provider's token endpoint while the refresh lock is held, so that a slow
+	// provider holds the lock, and a database connection, only briefly.
+	sharedGrantProviderTimeout = 15 * time.Second
+	// sharedGrantSaveAttempts is how many times a refreshed grant is saved before the refresh is given up. The
+	// provider may have rotated the refresh token, so a refresh that is not saved can leave the grant unusable.
+	sharedGrantSaveAttempts = 3
+)
+
+var (
+	// ErrOAuthGrantInvalid reports that a vMCP's preconfigured OAuth grant no longer works: it was revoked, its target
+	// changed, or the provider refused to refresh it. An administrator must authorize it again; until then no one who
+	// uses it, user or agent, can reach the component, none connects to it without the grant, and no user is asked to
+	// authorize it with their own account instead.
+	ErrOAuthGrantInvalid = errors.New("the vMCP's preconfigured OAuth grant is no longer valid and must be authorized again")
+	// ErrOAuthGrantUnavailable reports that a vMCP's preconfigured OAuth grant could not be refreshed for a reason that
+	// may pass, such as the provider being unreachable or failing. The grant is left valid.
+	ErrOAuthGrantUnavailable = errors.New("the vMCP's preconfigured OAuth grant could not be refreshed")
+
+	// errNoRefreshToken reports that a user's token expired and has no refresh token, so that, as with a refresh the
+	// provider refuses, only authorizing the account again replaces it.
+	errNoRefreshToken = errors.New("the access token expired and there is no refresh token")
+
+	errPreconfiguredOAuthWrite = errors.New("a vMCP's preconfigured OAuth grant is written only through an administrator's authorization")
+)
+
 type GlobalTokenStore interface {
-	ForUserAndMCP(userID, mcpID, mcpURL string) TokenStorage
+	// ForUserAndMCP returns the storage of userID's grant for the MCP server reached at mcpURL through tunnelName,
+	// empty for a direct connection. A grant obtained through another route is not read.
+	ForUserAndMCP(userID, mcpID, mcpURL, tunnelName string) TokenStorage
 }
 
 type TokenStorage interface {
@@ -35,9 +69,11 @@ type tokenStore struct {
 	gatewayClient         *gateway.Client
 	refreshHTTPClient     *http.Client
 	userID, mcpID, mcpURL string
-	mu                    sync.Mutex
-	catalogEntry          catalogCredentialFence
-	catalogEntryCaptured  bool
+	// tunnelName is the route the grant is read and written for; empty is a direct connection.
+	tunnelName           string
+	mu                   sync.Mutex
+	catalogEntry         catalogCredentialFence
+	catalogEntryCaptured bool
 }
 
 type catalogCredentialFence struct {
@@ -57,6 +93,24 @@ type storageBackedTokenSource struct {
 	source oauth2.TokenSource
 }
 
+// sharedGrantRefresher refreshes a vMCP's preconfigured OAuth grant for one connection, under the grant's refresh
+// lock. It reads the grant, and the client it was issued to, again under the lock, so a grant replaced meanwhile is
+// refreshed with its own client.
+type sharedGrantRefresher struct {
+	store      *tokenStore
+	httpClient *http.Client
+}
+
+// pairTokenRefresher refreshes the upstream account a user connected through an agent (principal.DelegatedOwner),
+// which the agent may use for the user in many requests at once. As a vMCP's shared grant is (sharedGrantRefresher),
+// it is refreshed under the token's refresh lock: a caller that finds it expired takes the lock, reads the token
+// again, and uses the one another caller saved meanwhile, so that with a provider that rotates refresh tokens, a
+// caller with the old refresh token never has it refused, and never takes the refusal for the account being revoked.
+type pairTokenRefresher struct {
+	store      *tokenStore
+	httpClient *http.Client
+}
+
 func NewGlobalTokenStore(gatewayClient *gateway.Client, opts ...GlobalTokenStoreOption) GlobalTokenStore {
 	g := &globalTokenStore{
 		gatewayClient: gatewayClient,
@@ -67,18 +121,19 @@ func NewGlobalTokenStore(gatewayClient *gateway.Client, opts ...GlobalTokenStore
 	return g
 }
 
-func (g *globalTokenStore) ForUserAndMCP(userID, mcpID, mcpURL string) TokenStorage {
+func (g *globalTokenStore) ForUserAndMCP(userID, mcpID, mcpURL, tunnelName string) TokenStorage {
 	return &tokenStore{
 		gatewayClient:     g.gatewayClient,
 		refreshHTTPClient: g.refreshHTTPClient,
 		mcpID:             mcpID,
 		userID:            userID,
 		mcpURL:            mcpURL,
+		tunnelName:        tunnelName,
 	}
 }
 
 func (t *tokenStore) GetTokenConfig(ctx context.Context) (*oauth2.Config, *oauth2.Token, error) {
-	mcpToken, err := t.gatewayClient.GetMCPOAuthToken(ctx, t.userID, t.mcpID, t.mcpURL)
+	mcpToken, err := t.gatewayClient.GetMCPOAuthToken(ctx, t.userID, t.mcpID, t.mcpURL, t.tunnelName)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil, nil
@@ -91,23 +146,10 @@ func (t *tokenStore) GetTokenConfig(ctx context.Context) (*oauth2.Config, *oauth
 		return nil, nil, nil
 	}
 
-	conf := &oauth2.Config{
-		ClientID:     mcpToken.ClientID,
-		ClientSecret: mcpToken.ClientSecret,
-		Endpoint: oauth2.Endpoint{
-			AuthURL:   mcpToken.AuthURL,
-			TokenURL:  mcpToken.TokenURL,
-			AuthStyle: mcpToken.AuthStyle,
-		},
-		RedirectURL: mcpToken.RedirectURL,
-	}
-	if mcpToken.Scopes != "" {
-		conf.Scopes = strings.Split(mcpToken.Scopes, " ")
-	}
-
+	conf := grantOAuthConfig(mcpToken)
 	catalogEntryName := mcpToken.CatalogEntryName
 	if catalogEntryName == "" {
-		catalogEntryName, err = t.gatewayClient.CatalogEntryForCurrentOAuthCredential(ctx, t.userID, t.mcpID, t.mcpURL, conf)
+		catalogEntryName, err = t.gatewayClient.CatalogEntryForCurrentOAuthCredential(ctx, t.userID, t.mcpID, t.mcpURL, t.tunnelName, conf)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -119,15 +161,8 @@ func (t *tokenStore) GetTokenConfig(ctx context.Context) (*oauth2.Config, *oauth
 	t.catalogEntryCaptured = true
 	t.mu.Unlock()
 
-	token := &oauth2.Token{
-		AccessToken:  mcpToken.AccessToken,
-		RefreshToken: mcpToken.RefreshToken,
-		TokenType:    mcpToken.TokenType,
-		ExpiresIn:    mcpToken.ExpiresIn,
-		Expiry:       mcpToken.Expiry,
-	}
-
-	return conf, token.WithExtra(map[string]any{"obot_grant_id": mcpToken.GrantID}), nil
+	token := grantToken(mcpToken).WithExtra(map[string]any{"obot_grant_id": mcpToken.GrantID})
+	return conf, token, nil
 }
 
 func (t *tokenStore) RefreshTokenConfig(ctx context.Context, config *oauth2.Config, previous, token *oauth2.Token) error {
@@ -138,15 +173,19 @@ func (t *tokenStore) RefreshTokenConfig(ctx context.Context, config *oauth2.Conf
 	if err != nil {
 		return err
 	}
-	return t.gatewayClient.RefreshMCPOAuthTokenWithCatalogCredentialGenerationFence(ctx, t.userID, t.mcpID, t.mcpURL, grantID, fence.entryName, fence.generation, config, token)
+	return t.gatewayClient.RefreshMCPOAuthTokenWithCatalogCredentialGenerationFence(ctx, t.userID, t.mcpID, t.mcpURL, t.tunnelName, grantID, fence.entryName, fence.generation, config, token)
 }
 
 func (t *tokenStore) SetTokenConfig(ctx context.Context, config *oauth2.Config, token *oauth2.Token) error {
+	if principal.IsPreconfiguredOAuthOwner(t.userID) {
+		// A vMCP's grant is stored only by its administrator's callback, bound to who authorized it.
+		return errPreconfiguredOAuthWrite
+	}
 	fence, err := t.catalogCredentialFence(ctx, config)
 	if err != nil {
 		return err
 	}
-	return t.gatewayClient.ReplaceMCPOAuthTokenWithCatalogCredentialGenerationFence(ctx, t.userID, t.mcpID, t.mcpURL, "", fence.entryName, fence.generation, config, token)
+	return t.gatewayClient.ReplaceMCPOAuthTokenWithCatalogCredentialGenerationFence(ctx, t.userID, t.mcpID, t.mcpURL, t.tunnelName, "", fence.entryName, fence.generation, config, token)
 }
 
 // catalogCredentialFence returns the catalog binding captured when the token was read,
@@ -159,15 +198,22 @@ func (t *tokenStore) catalogCredentialFence(ctx context.Context, config *oauth2.
 		return fence, nil
 	}
 	var err error
-	fence.entryName, err = t.gatewayClient.CatalogEntryForCurrentOAuthCredential(ctx, t.userID, t.mcpID, t.mcpURL, config)
+	fence.entryName, err = t.gatewayClient.CatalogEntryForCurrentOAuthCredential(ctx, t.userID, t.mcpID, t.mcpURL, t.tunnelName, config)
 	return fence, err
 }
 
 func (t *tokenStore) DeleteTokenConfig(ctx context.Context) error {
+	if principal.IsPreconfiguredOAuthOwner(t.userID) {
+		// A vMCP's grant is deleted only with its component or vMCP, or when an administrator revokes it.
+		return errPreconfiguredOAuthWrite
+	}
 	return t.gatewayClient.DeleteMCPOAuthTokenForURL(ctx, t.userID, t.mcpID, t.mcpURL)
 }
 
 func (t *tokenStore) TokenSource(ctx context.Context) (oauth2.TokenSource, error) {
+	if principal.IsPreconfiguredOAuthOwner(t.userID) {
+		return t.sharedGrantTokenSource(ctx)
+	}
 	config, token, err := t.GetTokenConfig(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get token config: %w", err)
@@ -176,13 +222,270 @@ func (t *tokenStore) TokenSource(ctx context.Context) (oauth2.TokenSource, error
 	if config == nil || token == nil {
 		return nil, nil
 	}
-	// Use the server-specific client from ctx when available (including its tunnel),
-	// otherwise use the operator's configured policy for background refreshes.
+	// Refreshes reuse the HTTP client the caller put in ctx with withOAuthHTTPClient, so
+	// they follow the same egress policy and network path as the rest of the connection.
 	httpClient, _ := ctx.Value(oauth2.HTTPClient).(*http.Client)
 	if httpClient == nil {
 		httpClient = t.refreshHTTPClient
 	}
-	return newStorageBackedTokenSourceWithClient(t, config, token, httpClient), nil
+	if _, pair := principal.ParseDelegatedOwner(t.userID); pair {
+		if httpClient == nil {
+			httpClient = strictEgressClient
+		}
+		return oauth2.ReuseTokenSource(token, &pairTokenRefresher{store: t, httpClient: httpClient}), nil
+	}
+	if ExpiredWithoutRefreshToken(token) {
+		// The token expired and cannot be refreshed, so only signing in again replaces it. It is removed, and requests go
+		// without a token, so that the user is in the state of one who never signed in: the server's 401 starts the
+		// sign-in, and nothing reports the account as connected. A token source would instead fail every request before
+		// it is sent, and the user would never be asked to sign in.
+		t.forgetUnrefreshableToken(ctx, token)
+		return nil, nil
+	}
+	return newStorageBackedTokenSource(t, config, token, httpClient), nil
+}
+
+// forgetUnrefreshableToken removes token, a user's own token that expired with no refresh token. It is removed by its
+// grant ID, so that a token the user stored by signing in again since it was read, which has a new grant ID, is kept.
+// A failure is only logged: the token is not used either way.
+func (t *tokenStore) forgetUnrefreshableToken(ctx context.Context, token *oauth2.Token) {
+	grantID, _ := token.Extra("obot_grant_id").(string)
+	if grantID == "" {
+		return
+	}
+	if err := t.gatewayClient.DeleteMCPOAuthGrants(ctx, t.userID, t.mcpID, []string{grantID}); err != nil {
+		slog.WarnContext(ctx, "Failed to remove an expired OAuth token that has no refresh token", "mcpID", t.mcpID, "error", err)
+	}
+}
+
+func (r *pairTokenRefresher) Token() (*oauth2.Token, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), sharedGrantRefreshTimeout)
+	defer cancel()
+
+	t := r.store
+	var result *oauth2.Token
+	err := t.gatewayClient.WithMCPOAuthRefreshLock(ctx, t.userID, t.mcpID, func(ctx context.Context, locked *gateway.MCPOAuthRefresh) error {
+		current, err := locked.Token(ctx, t.mcpURL, t.tunnelName)
+		if err != nil {
+			return fmt.Errorf("failed to read the token: %w", err)
+		}
+		token := grantToken(current)
+		if token.Valid() {
+			// Another request refreshed it while this one waited.
+			result = token
+			return nil
+		}
+		if token.RefreshToken == "" {
+			// Only connecting the account again replaces it, as when the provider refuses a refresh (RefusedRefresh).
+			return errNoRefreshToken
+		}
+		conf := grantOAuthConfig(current)
+		refreshed, err := conf.TokenSource(withOAuthHTTPClient(ctx, r.httpClient), token).Token()
+		if err != nil {
+			// The refusal is returned as it is, so that the caller can tell a refused account (RefusedRefresh).
+			return err
+		}
+		if err := locked.Save(ctx, t.mcpURL, t.tunnelName, current.GrantID, conf, refreshed); err != nil {
+			return fmt.Errorf("failed to store token: %w", err)
+		}
+		result = refreshed
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// sharedGrantTokenSource returns the token source of a vMCP's preconfigured OAuth grant, which many users and agents,
+// on every replica, use at once. A grant marked invalid has none: ErrOAuthGrantInvalid.
+//
+// Its refresh is not the per-connection one of a user's token, which would let every caller refresh the same
+// refresh token, and every caller but the first be refused when the provider rotates it. Instead, a caller that finds
+// the token expired takes the grant's refresh lock (gateway.Client.WithMCPOAuthRefreshLock), reads the grant again,
+// and uses the token it finds if another caller refreshed it meanwhile; only otherwise does it refresh, and it saves
+// the result before releasing the lock.
+//
+// The store is only asked for the grant selected for a connection, so a grant that is gone was revoked, and one for
+// another target than the connection's URL no longer matches its component: both are ErrOAuthGrantInvalid, as is a
+// grant marked invalid. A grant is never used for another URL than the one it was authorized for.
+func (t *tokenStore) sharedGrantTokenSource(ctx context.Context) (oauth2.TokenSource, error) {
+	grant, err := t.gatewayClient.GetMCPOAuthToken(ctx, t.userID, t.mcpID, t.mcpURL, t.tunnelName)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrOAuthGrantInvalid
+	} else if err != nil {
+		return nil, fmt.Errorf("%w: read grant: %v", ErrOAuthGrantUnavailable, err)
+	}
+	if !t.usableGrant(grant) {
+		return nil, ErrOAuthGrantInvalid
+	}
+	// Refreshes use the HTTP client the caller put in ctx, as a user's do.
+	httpClient, _ := ctx.Value(oauth2.HTTPClient).(*http.Client)
+	if httpClient == nil {
+		httpClient = strictEgressClient
+	}
+	return oauth2.ReuseTokenSource(grantToken(grant), &sharedGrantRefresher{
+		store:      t,
+		httpClient: httpClient,
+	}), nil
+}
+
+func (r *sharedGrantRefresher) Token() (*oauth2.Token, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), sharedGrantRefreshTimeout)
+	defer cancel()
+
+	t := r.store
+	var (
+		result *oauth2.Token
+		// refused is why the grant gives no token. fn reports it here rather than returning it, because an error
+		// returned from fn rolls back the lock's transaction, and with it the grant being marked invalid.
+		refused error
+	)
+	err := t.gatewayClient.WithMCPOAuthRefreshLock(ctx, t.userID, t.mcpID, func(ctx context.Context, locked *gateway.MCPOAuthRefresh) error {
+		current, err := locked.Token(ctx, t.mcpURL, t.tunnelName)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// Revoked while the connection used it.
+			refused = ErrOAuthGrantInvalid
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("%w: read grant: %v", ErrOAuthGrantUnavailable, err)
+		}
+		if !t.usableGrant(current) {
+			refused = ErrOAuthGrantInvalid
+			return nil
+		}
+
+		conf := grantOAuthConfig(current)
+		token := grantToken(current)
+		if token.Valid() {
+			// Another caller, on this replica or another, refreshed the grant while this one waited.
+			result = token
+			return nil
+		}
+		if token.RefreshToken == "" {
+			r.invalidate(locked, current, "the access token expired and the grant has no refresh token")
+			refused = ErrOAuthGrantInvalid
+			return nil
+		}
+
+		providerCtx, cancelProvider := context.WithTimeout(ctx, sharedGrantProviderTimeout)
+		refreshed, err := conf.TokenSource(withOAuthHTTPClient(providerCtx, r.httpClient), token).Token()
+		cancelProvider()
+		if err != nil {
+			if RefusedRefresh(err) {
+				r.invalidate(locked, current, "the provider refused to refresh the grant (invalid_grant)")
+				refused = ErrOAuthGrantInvalid
+				return nil
+			}
+			// Anything else, such as a provider outage, may pass, so the grant stays valid. Only the status of the
+			// refusal is reported: its body is the provider's.
+			refused = fmt.Errorf("%w: %s", ErrOAuthGrantUnavailable, refreshFailure(err))
+			return nil
+		}
+
+		for attempt := 1; ; attempt++ {
+			err = locked.Save(ctx, t.mcpURL, t.tunnelName, current.GrantID, conf, refreshed)
+			if err == nil || errors.Is(err, gateway.ErrMCPOAuthGrantChanged) || attempt == sharedGrantSaveAttempts || ctx.Err() != nil {
+				break
+			}
+		}
+		if errors.Is(err, gateway.ErrMCPOAuthGrantChanged) {
+			// Revoked, authorized again or marked invalid while this caller refreshed it: the refreshed token is of an
+			// account the vMCP no longer uses, so it is never used.
+			refused = ErrOAuthGrantInvalid
+			return nil
+		}
+		if err != nil {
+			// The provider may have rotated the refresh token, so this connection keeps the token it got, and later
+			// callers may find the grant refused; nothing better can be done without the database.
+			slog.Error("Failed to save a refreshed vMCP preconfigured OAuth grant", "owner", t.userID, "mcpID", t.mcpID, "error", err)
+		}
+		result = refreshed
+		return nil
+	})
+	switch {
+	case err != nil:
+		return nil, err
+	case refused != nil:
+		return nil, refused
+	}
+	return result, nil
+}
+
+// invalidate marks the grant invalid for everyone who uses it, logging rather than failing if it cannot.
+func (r *sharedGrantRefresher) invalidate(locked *gateway.MCPOAuthRefresh, grant *gatewaytypes.MCPOAuthToken, reason string) {
+	t := r.store
+	marked, err := locked.Invalidate(grant.GrantID, reason)
+	if err != nil {
+		slog.Error("Failed to mark a vMCP preconfigured OAuth grant invalid", "owner", t.userID, "mcpID", t.mcpID, "error", err)
+		return
+	}
+	if marked {
+		slog.Warn("Marked a vMCP preconfigured OAuth grant invalid; an administrator must authorize it again", "owner", t.userID, "mcpID", t.mcpID, "reason", reason)
+	}
+}
+
+// RefusedRefresh reports whether err is the provider refusing to refresh a token with invalid_grant: the account was
+// revoked, or the refresh token expired. It is also true when the token expired with no refresh token. Only authorizing
+// the account again fixes it.
+func RefusedRefresh(err error) bool {
+	if errors.Is(err, errNoRefreshToken) {
+		return true
+	}
+	retrieveErr, ok := errors.AsType[*oauth2.RetrieveError](err)
+	return ok && retrieveErr.ErrorCode == "invalid_grant"
+}
+
+// refreshFailure describes a failed refresh without the provider's response body or any token.
+func refreshFailure(err error) string {
+	if retrieveErr, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
+		if retrieveErr.Response != nil {
+			return fmt.Sprintf("token endpoint answered %d %s", retrieveErr.Response.StatusCode, retrieveErr.ErrorCode)
+		}
+		return "token endpoint refused the refresh " + retrieveErr.ErrorCode
+	}
+	return "token endpoint unreachable"
+}
+
+// usableGrant reports whether grant, a vMCP's preconfigured OAuth grant, is for the URL this store's connection reaches
+// and is not marked invalid.
+func (t *tokenStore) usableGrant(grant *gatewaytypes.MCPOAuthToken) bool {
+	return grant.URL == t.mcpURL && grant.InvalidatedAt == nil
+}
+
+// ExpiredWithoutRefreshToken reports whether token can no longer be used and cannot be refreshed, so that only
+// authorizing the account again replaces it. A user's token like this is removed, not sent (tokenStore.TokenSource).
+func ExpiredWithoutRefreshToken(token *oauth2.Token) bool {
+	return !token.Valid() && token.RefreshToken == ""
+}
+
+// grantToken is the OAuth token a stored token holds.
+func grantToken(token *gatewaytypes.MCPOAuthToken) *oauth2.Token {
+	return &oauth2.Token{
+		AccessToken:  token.AccessToken,
+		RefreshToken: token.RefreshToken,
+		TokenType:    token.TokenType,
+		ExpiresIn:    token.ExpiresIn,
+		Expiry:       token.Expiry,
+	}
+}
+
+// grantOAuthConfig is the OAuth client configuration a stored token was issued to.
+func grantOAuthConfig(token *gatewaytypes.MCPOAuthToken) *oauth2.Config {
+	conf := &oauth2.Config{
+		ClientID:     token.ClientID,
+		ClientSecret: token.ClientSecret,
+		Endpoint: oauth2.Endpoint{
+			AuthURL:   token.AuthURL,
+			TokenURL:  token.TokenURL,
+			AuthStyle: token.AuthStyle,
+		},
+		RedirectURL: token.RedirectURL,
+	}
+	if token.Scopes != "" {
+		conf.Scopes = strings.Split(token.Scopes, " ")
+	}
+	return conf
 }
 
 func newStorageBackedTokenSource(tokenStorage TokenStorage, conf *oauth2.Config, tok *oauth2.Token, clients ...*http.Client) oauth2.TokenSource {

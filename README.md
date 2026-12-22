@@ -95,7 +95,7 @@ The Obot CLI brings approved MCP servers and skills to users and their local AI 
 - Inventory installed AI clients, MCP servers, skills, and plugins.
 - Install hooks for Claude Code, Codex, Cursor, Kiro, and VS Code.
 - Record local tool calls alongside activity passing through Obot gateways.
-- Enforce tool-call allowlists for Claude Code, Codex, Cursor, and Kiro on managed devices (experimental).
+- Enforce tool-call allowlists for Claude Code, Codex, Cursor, and Kiro on managed devices (stable for Claude Code, beta for other clients).
 - Install manually or deploy through MDMs such as Microsoft Intune.
 
 ### Identity and Access Control
@@ -147,9 +147,7 @@ See the [Installation Guide](https://docs.obot.ai/installation/overview) for Kub
 
 ## Design and architecture
 
-Significant changes begin as [Obot Design Proposals](https://github.com/obot-platform/obot-design-proposals) so the architecture can be discussed before implementation. Architectural decisions that ship are recorded as concise [Architecture Decision Records](adr/README.md) in this repository.
-
-An ODP captures the proposed design and the discussion that shaped it. An ADR records the durable decision reflected in the implementation.
+Architectural decisions are recorded as concise [Architecture Decision Records](adr/README.md) in this repository. Significant changes begin as a pull request that adds a `Proposed` ADR so the design can be discussed before implementation; the ADR is marked `Accepted` when the implementation ships. Smaller decisions are recorded in an ADR included with the implementation pull request.
 
 ## Documentation and Community
 

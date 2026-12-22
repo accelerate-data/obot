@@ -139,10 +139,10 @@ func testCapturedOAuthFlow(t *testing.T, componentCount int, checkPendingURL, du
 			MCPRuntimeBackend: mcp.RuntimeBackendKubernetes,
 			MCPNamespace:      "mcp",
 		}, nil,
-		&rest.Config{Host: "http://kubernetes.invalid"}, storage, storage, storage, gateway, system.DefaultNamespace, nil)
+		&rest.Config{Host: "http://kubernetes.invalid"}, storage, storage, storage, gateway, system.DefaultNamespace, nil, nil, nil)
 	require.NoError(t, err)
 
-	factory := NewMCPOAuthHandlerFactory("http://obot.example", manager, storage, gateway, tokens, "", true)
+	factory := NewMCPOAuthHandlerFactory("http://obot.example", manager, storage, gateway, tokens, "", true, nil)
 	factory.resolveOAuthClient = func(context.Context, kclient.Client, string) (v1.OAuthClient, error) {
 		return v1.OAuthClient{Spec: v1.OAuthClientSpec{Manifest: types.OAuthClientManifest{ClientName: "test-client"}}}, nil
 	}
@@ -194,7 +194,7 @@ func testCapturedOAuthFlow(t *testing.T, componentCount int, checkPendingURL, du
 		})
 
 		// A valid but underscoped credential must not suppress captured requirements.
-		require.NoError(t, gateway.ReplaceMCPOAuthToken(t.Context(), "42", target.ConnectID(), cfg.URL, "", &oauth2.Config{
+		require.NoError(t, gateway.ReplaceMCPOAuthToken(t.Context(), "42", target.ConnectID(), cfg.URL, "", "", &oauth2.Config{
 			ClientID: "old-client",
 			Scopes:   []string{"read"},
 		}, &oauth2.Token{
@@ -465,7 +465,7 @@ func TestCapturedOAuthRecoversSavedTokenAfterNotificationFailure(t *testing.T) {
 	req := vmcpComponentRequest(vmcpConsentStorage(request), "vmcpi1test", requirement.Component)
 	req.GatewayClient = gateway
 	key := upstreamRequirementKey(requirement)
-	err := gateway.ReplaceMCPOAuthToken(t.Context(), "42", requirement.ConnectID, requirement.URL, request.Name, &oauth2.Config{}, &oauth2.Token{AccessToken: "saved"}, key)
+	err := gateway.ReplaceMCPOAuthToken(t.Context(), "42", requirement.ConnectID, requirement.URL, "", request.Name, &oauth2.Config{}, &oauth2.Token{AccessToken: "saved"}, key)
 	require.ErrorContains(t, err, "controller notification failed")
 
 	factory := &MCPOAuthHandlerFactory{}
@@ -488,14 +488,14 @@ func TestTokenConfigurationDoesNotCrossMCPResources(t *testing.T) {
 		Endpoint: oauth2.Endpoint{AuthURL: "https://provider.test/authorize", TokenURL: "https://provider.test/token"},
 		Scopes:   []string{"old-resource-scope"},
 	}
-	require.NoError(t, gateway.ReplaceMCPOAuthToken(t.Context(), "42", "ms1remote", "https://provider.test/old", "", conf, &oauth2.Token{AccessToken: "old"}))
+	require.NoError(t, gateway.ReplaceMCPOAuthToken(t.Context(), "42", "ms1remote", "https://provider.test/old", "", "", conf, &oauth2.Token{AccessToken: "old"}))
 
 	store := mcp.NewGlobalTokenStore(gateway)
-	old, _, err := store.ForUserAndMCP("42", "ms1remote", "https://provider.test/old").GetTokenConfig(t.Context())
+	old, _, err := store.ForUserAndMCP("42", "ms1remote", "https://provider.test/old", "").GetTokenConfig(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, conf.Scopes, old.Scopes)
 
-	changed, token, err := store.ForUserAndMCP("42", "ms1remote", "https://provider.test/new").GetTokenConfig(t.Context())
+	changed, token, err := store.ForUserAndMCP("42", "ms1remote", "https://provider.test/new", "").GetTokenConfig(t.Context())
 	require.NoError(t, err)
 	require.Nil(t, changed)
 	require.Nil(t, token)

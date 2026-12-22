@@ -16,8 +16,10 @@ import (
 	gatewaytypes "github.com/obot-platform/obot/pkg/gateway/types"
 	"github.com/obot-platform/obot/pkg/groupref"
 	"github.com/obot-platform/obot/pkg/mcp"
+	"github.com/obot-platform/obot/pkg/mcpcatalog"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
+	"github.com/obot-platform/obot/pkg/tunnel"
 	vmcpconfig "github.com/obot-platform/obot/pkg/vmcp"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/util/retry"
@@ -50,7 +52,7 @@ func (*VMCPHandler) List(req api.Context) error {
 		return fmt.Errorf("failed to list VMCPs: %w", err)
 	}
 
-	all := (req.UserIsAdmin() || req.UserIsAuditor()) && req.URL.Query().Get("all") == "true"
+	all := req.UserCanViewAdmin() && req.URL.Query().Get("all") == "true"
 	minimal := req.URL.Query().Get("minimal") == "true"
 
 	instances, err := vmcpconfig.FindInstances(req.Context(), req.Storage, req.Namespace(), req.User.GetUID())
@@ -128,9 +130,9 @@ func (*VMCPHandler) Get(req api.Context) error {
 
 // vmcpForUser limits a shared VMCP to the components, tools, and profiles that
 // apply to the requesting user. Administrators and personal owners manage the definition,
-// and auditors review it, so they see all of it.
+// and admin read-only users and auditors review it, so they see all of it.
 func vmcpForUser(req api.Context, vmcp v1.VMCP) v1.VMCP {
-	if req.UserIsAuditor() || authz.UserCanManageVMCP(req.User, &vmcp) {
+	if req.UserCanViewAdmin() || authz.UserCanManageVMCP(req.User, &vmcp) {
 		return vmcp
 	}
 
@@ -139,12 +141,16 @@ func vmcpForUser(req api.Context, vmcp v1.VMCP) v1.VMCP {
 	manifest.Components = vmcpconfig.EnabledComponents(req.User, vmcp, manifest.Components)
 	// Only the profiles grant tools here. An instance's selection narrows its own
 	// connection, not the VMCP definition.
-	grant := vmcpconfig.AllowedTools(req.User, manifest.Profiles, nil)
+	grant := vmcpconfig.AllowedTools(req.User, vmcp, nil)
 	for i := range manifest.Components {
 		component := &manifest.Components[i]
 		component.ToolOverrides, _ = vmcpconfig.GrantedToolOverrides(component.ID, component.ToolOverrides, grant)
 	}
-	manifest.Profiles = vmcpconfig.MatchingProfiles(req.User, manifest.Profiles)
+	manifest.Profiles = vmcpconfig.CallerProfiles(req.User, vmcp)
+
+	// A GitOps vMCP with a missing catalog entry refuses every connection, including ones that
+	// only use visible components, so check before hiding statuses.
+	sourceMissing := vmcpSourceMissing(vmcp)
 
 	// Component statuses are keyed by name. Readiness only reflects the visible components.
 	visible := make(map[string]struct{}, len(manifest.Components))
@@ -155,10 +161,17 @@ func vmcpForUser(req api.Context, vmcp v1.VMCP) v1.VMCP {
 		_, ok := visible[status.Name]
 		return !ok
 	})
-	vmcp.Status.Ready = len(vmcp.Status.Components) == len(manifest.Components) && !slices.ContainsFunc(vmcp.Status.Components, func(status v1.VMCPComponentStatus) bool {
+	vmcp.Status.Ready = !sourceMissing && len(vmcp.Status.Components) == len(manifest.Components) && !slices.ContainsFunc(vmcp.Status.Components, func(status v1.VMCPComponentStatus) bool {
 		return !status.Ready
 	})
 	return vmcp
+}
+
+// vmcpSourceMissing reports whether a GitOps vMCP refuses connections because a catalog entry it uses is missing.
+func vmcpSourceMissing(vmcp v1.VMCP) bool {
+	return vmcp.Spec.SourceURL != "" && slices.ContainsFunc(vmcp.Status.Components, func(status v1.VMCPComponentStatus) bool {
+		return status.SourceMissing
+	})
 }
 
 func (h *VMCPHandler) Create(req api.Context) error {
@@ -174,7 +187,7 @@ func (h *VMCPHandler) Create(req api.Context) error {
 		userID = req.User.GetUID()
 	}
 
-	if err := h.loadComponentSnapshots(req, &manifest, userID, nil); err != nil {
+	if err := h.loadComponentSnapshots(req, &manifest, userID, nil, true, nil); err != nil {
 		return err
 	}
 
@@ -194,6 +207,9 @@ func (h *VMCPHandler) Create(req api.Context) error {
 	if err := vmcpconfig.InitializeComponentIDs(&manifest); err != nil {
 		return types.NewErrBadRequest("invalid VMCP manifest: %v", err)
 	}
+	if err := vmcpconfig.InitializeProfileIDs(&manifest); err != nil {
+		return types.NewErrBadRequest("invalid VMCP manifest: %v", err)
+	}
 
 	staticConfiguration := vmcpconfig.ExtractStaticConfiguration(&manifest, nil)
 
@@ -207,7 +223,7 @@ func (h *VMCPHandler) Create(req api.Context) error {
 			CreatorUserID: req.User.GetUID(),
 		},
 	}
-	if err := writeNewGroupSubjects(req, groupref.VMCPProfileSubjects(manifest), nil, func() error {
+	if err := writeNewSubjects(req, groupref.VMCPProfileSubjects(manifest), nil, func() error {
 		if err := req.Create(&vmcp); err != nil {
 			return fmt.Errorf("failed to create VMCP: %w", err)
 		}
@@ -215,13 +231,21 @@ func (h *VMCPHandler) Create(req api.Context) error {
 	}); err != nil {
 		return err
 	}
+	// The subjects the vMCP grants are recorded once it is created for good. A create that fails after this deletes the
+	// vMCP, which then granted no one anything; only a vMCP that could not be deleted is recorded as created.
+	removeOnFailure := func(err error) error {
+		if cleanupErr := req.Delete(&vmcp); cleanupErr != nil {
+			recordProfileSubjectChanges(req, vmcp.Name, subjectChangeCreate, nil, manifest.Profiles)
+			return errors.Join(err, cleanupErr)
+		}
+		return err
+	}
 	if err := req.GatewayClient.UpsertCredential(req.Context(), gatewaytypes.Credential{
 		Context: vmcpconfig.StaticConfigurationCredentialContext(vmcp.Name),
 		Name:    vmcpconfig.ConfigurationCredentialName(),
 		Secrets: staticConfiguration,
 	}); err != nil {
-		cleanupErr := req.Delete(&vmcp)
-		return errors.Join(fmt.Errorf("failed to store VMCP static configuration: %w", err), cleanupErr)
+		return removeOnFailure(fmt.Errorf("failed to store VMCP static configuration: %w", err))
 	}
 	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		if err := req.Get(&vmcp, vmcp.Name); err != nil {
@@ -230,9 +254,9 @@ func (h *VMCPHandler) Create(req api.Context) error {
 		vmcpconfig.SetStaticConfigurationHashes(&vmcp, staticConfiguration)
 		return req.Update(&vmcp)
 	}); err != nil {
-		cleanupErr := req.Delete(&vmcp)
-		return errors.Join(fmt.Errorf("failed to publish VMCP static configuration: %w", err), cleanupErr)
+		return removeOnFailure(fmt.Errorf("failed to publish VMCP static configuration: %w", err))
 	}
+	recordProfileSubjectChanges(req, vmcp.Name, subjectChangeCreate, nil, manifest.Profiles)
 	releaseOAuth()
 	instance, err := vmcpconfig.FindInstance(req.Context(), req.Storage, vmcp.Namespace, vmcp.Name, req.User.GetUID())
 	if err != nil {
@@ -261,8 +285,11 @@ func (h *VMCPHandler) Update(req api.Context) error {
 	if err := vmcpconfig.ReconcileComponentIDs(vmcp.Spec.Manifest, &manifest); err != nil {
 		return types.NewErrBadRequest("invalid VMCP manifest: %v", err)
 	}
+	if err := vmcpconfig.ReconcileProfileIDs(vmcp.Spec.Manifest, &manifest); err != nil {
+		return types.NewErrBadRequest("invalid VMCP manifest: %v", err)
+	}
 	vmcpconfig.PruneRemovedComponentProfiles(vmcp.Spec.Manifest.Components, &manifest)
-	if err := h.loadComponentSnapshots(req, &manifest, vmcp.Spec.UserID, vmcp.Spec.Manifest.Components); err != nil {
+	if err := h.loadComponentSnapshots(req, &manifest, vmcp.Spec.UserID, vmcp.Spec.Manifest.Components, true, nil); err != nil {
 		return err
 	}
 	var added []types.VMCPComponent
@@ -299,6 +326,7 @@ func (h *VMCPHandler) Update(req api.Context) error {
 	hadCredential := err == nil
 
 	staticConfiguration := vmcpconfig.ExtractStaticConfiguration(&manifest, cred.Secrets)
+	previousProfiles := slices.Clone(vmcp.Spec.Manifest.Profiles)
 	vmcp.Spec.Manifest = manifest
 	if vmcp.Spec.StaticConfigurationCredentialName != "" {
 		vmcpconfig.VersionStaticConfiguration(&vmcp, staticConfiguration)
@@ -306,7 +334,7 @@ func (h *VMCPHandler) Update(req api.Context) error {
 		vmcpconfig.SetStaticConfigurationHashes(&vmcp, staticConfiguration)
 	}
 
-	if err := writeNewGroupSubjects(req, groupref.VMCPProfileSubjects(manifest), previousSubjects, func() error {
+	if err := writeNewSubjects(req, groupref.VMCPProfileSubjects(manifest), previousSubjects, func() error {
 		if err := req.GatewayClient.UpsertCredential(req.Context(), gatewaytypes.Credential{
 			Context: credentialContext,
 			Name:    vmcpconfig.StaticConfigurationCredentialName(&vmcp),
@@ -351,6 +379,7 @@ func (h *VMCPHandler) Update(req api.Context) error {
 	}); err != nil {
 		return err
 	}
+	recordProfileSubjectChanges(req, vmcp.Name, subjectChangeUpdate, previousProfiles, manifest.Profiles)
 	releaseOAuth()
 	instance, err := vmcpconfig.FindInstance(req.Context(), req.Storage, vmcp.Namespace, vmcp.Name, req.User.GetUID())
 	if err != nil {
@@ -361,6 +390,8 @@ func (h *VMCPHandler) Update(req api.Context) error {
 
 // TriggerUpdate adopts current catalog snapshots in one resource update. It does
 // not change policies or credentials; ordinary edits never refresh snapshots.
+// A catalog-synced vMCP adopts snapshots only through catalog sync, which checks
+// what Git must provide, so for one it only releases outdated connection snapshots.
 func (h *VMCPHandler) TriggerUpdate(req api.Context) error {
 	// Refresh remains available before OAuth is configured, but publishing new
 	// snapshots must serialize with connection creation and credential changes.
@@ -371,14 +402,37 @@ func (h *VMCPHandler) TriggerUpdate(req api.Context) error {
 		}
 		defer release()
 	}
-	var vmcp v1.VMCP
+	var (
+		vmcp       v1.VMCP
+		allBlocked error
+	)
+	if err := req.Get(&vmcp, req.PathValue("vmcp_id")); err != nil {
+		return err
+	}
+	if vmcp.Spec.SourceURL != "" {
+		return releaseCatalogVMCPConnectionSnapshots(req, vmcp)
+	}
+	blocked := map[string]error{}
 	// Controllers write the vMCP's status concurrently, so reload and retry on conflict.
 	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		if err := req.Get(&vmcp, req.PathValue("vmcp_id")); err != nil {
 			return err
 		}
-		if err := h.loadComponentSnapshots(req, &vmcp.Spec.Manifest, vmcp.Spec.UserID, nil); err != nil {
+		previous := slices.Clone(vmcp.Spec.Manifest.Components)
+		clear(blocked)
+		allBlocked = nil
+		if err := h.loadComponentSnapshots(req, &vmcp.Spec.Manifest, vmcp.Spec.UserID, previous, false, blocked); err != nil {
 			return err
+		}
+		// A partial update still succeeds; one that can adopt nothing reports why. It has nothing to publish, but
+		// connections still release their outdated snapshots below, or drift would report an update that never clears.
+		if len(blocked) == len(previous) {
+			for _, component := range previous {
+				if err := blocked[component.ID]; err != nil {
+					allBlocked = err
+					return nil
+				}
+			}
 		}
 		if err := vmcp.Spec.Manifest.Validate(); err != nil {
 			return types.NewErrBadRequest("invalid VMCP manifest: %v", err)
@@ -392,14 +446,35 @@ func (h *VMCPHandler) TriggerUpdate(req api.Context) error {
 	}); err != nil {
 		return err
 	}
-	// Release snapshots only after the update is published. Drift detection keeps reporting
+	// Release snapshots only after any update is published; when every component is blocked, nothing was
+	// published and connections move onto the unchanged snapshots. Drift detection keeps reporting
 	// snapshots that remain, so a failed release is completed by triggering the update again.
+	if err := releaseOutdatedLegacyComponents(req, vmcp); err != nil {
+		return err
+	}
+	return allBlocked
+}
+
+// releaseCatalogVMCPConnectionSnapshots releases the outdated snapshots that a catalog-synced vMCP's
+// connections retain, and refuses the update when there are none, since only catalog sync updates
+// the vMCP itself.
+func releaseCatalogVMCPConnectionSnapshots(req api.Context, vmcp v1.VMCP) error {
+	var instances v1.VMCPInstanceList
+	if err := req.List(&instances, kclient.MatchingFields{"spec.manifest.vmcpID": vmcp.Name}); err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(instances.Items, func(instance v1.VMCPInstance) bool {
+		return releaseOutdatedLegacyComponentsOf(vmcp, instance.DeepCopy())
+	}) {
+		return types.NewErrBadRequest("catalog synced vMCP %s is updated by catalog sync", vmcp.Name)
+	}
 	return releaseOutdatedLegacyComponents(req, vmcp)
 }
 
 // releaseOutdatedLegacyComponents releases the outdated snapshots that migrated connections retain
 // for components of the published vMCP. Snapshots retained for a component the update changed
-// are already released by the change itself.
+// are already released by the change itself. Those of a blocked component are released too: the
+// connection moves onto the component's kept snapshot, which the blocked assignment does not affect.
 func releaseOutdatedLegacyComponents(req api.Context, vmcp v1.VMCP) error {
 	var instances v1.VMCPInstanceList
 	if err := req.List(&instances, kclient.MatchingFields{"spec.manifest.vmcpID": vmcp.Name}); err != nil {
@@ -465,17 +540,55 @@ func (*VMCPHandler) Reveal(req api.Context) error {
 		return fmt.Errorf("failed to get VMCP: %w", err)
 	}
 
-	credential, err := req.GatewayClient.RevealCredential(req.Context(),
-		[]string{vmcpconfig.StaticConfigurationCredentialContext(vmcp.Name)},
-		vmcpconfig.StaticConfigurationCredentialName(&vmcp),
-	)
+	secrets, err := readVMCPStaticConfiguration(req, &vmcp)
 	if err != nil {
-		if _, ok := errors.AsType[gclient.CredentialNotFoundError](err); !ok {
-			return fmt.Errorf("failed to reveal VMCP configuration: %w", err)
-		}
+		return fmt.Errorf("failed to reveal VMCP configuration: %w", err)
 	}
 
-	return req.Write(vmcpConfiguration(vmcp.Spec.Manifest.Components, credential.Secrets, types.VMCPConfigurationPolicyFixed))
+	return req.Write(vmcpConfiguration(vmcp.Spec.Manifest.Components, secrets, types.VMCPConfigurationPolicyFixed))
+}
+
+func (*VMCPHandler) ConfigurationPresence(req api.Context) error {
+	var vmcp v1.VMCP
+	if err := req.Get(&vmcp, req.PathValue("vmcp_id")); err != nil {
+		return fmt.Errorf("failed to get VMCP: %w", err)
+	}
+
+	componentID := req.PathValue("component_id")
+	index := slices.IndexFunc(vmcp.Spec.Manifest.Components, func(component types.VMCPComponent) bool {
+		return component.ID == componentID
+	})
+	if index < 0 {
+		return types.NewErrNotFound("VMCP component %q not found", componentID)
+	}
+
+	secrets, err := readVMCPStaticConfiguration(req, &vmcp)
+	if err != nil {
+		return fmt.Errorf("failed to check VMCP configuration presence: %w", err)
+	}
+
+	// Only list keys from the current component's fixed policies. The credential may still
+	// contain values for a policy or component that was removed.
+	presence := types.VMCPConfigurationPresence{ConfiguredFields: []string{}}
+	for _, policy := range vmcp.Spec.Manifest.Components[index].Configuration {
+		if policy.Policy == types.VMCPConfigurationPolicyFixed && policy.SecretBinding == nil &&
+			secrets[vmcpconfig.ConfigurationKey(componentID, policy.Key)] != "" {
+			presence.ConfiguredFields = append(presence.ConfiguredFields, policy.Key)
+		}
+	}
+	req.ResponseWriter.Header().Set("Cache-Control", "no-store")
+	return req.Write(presence)
+}
+
+func readVMCPStaticConfiguration(req api.Context, vmcp *v1.VMCP) (map[string]string, error) {
+	credential, err := req.GatewayClient.RevealCredential(req.Context(),
+		[]string{vmcpconfig.StaticConfigurationCredentialContext(vmcp.Name)},
+		vmcpconfig.StaticConfigurationCredentialName(vmcp),
+	)
+	if _, ok := errors.AsType[gclient.CredentialNotFoundError](err); ok {
+		return nil, nil
+	}
+	return credential.Secrets, err
 }
 
 func (*VMCPHandler) Deconfigure(req api.Context) error {
@@ -522,7 +635,7 @@ func (*VMCPHandler) Deconfigure(req api.Context) error {
 	return req.Write(convertVMCPForInstance(req, vmcp, instance))
 }
 
-func (h *VMCPHandler) loadComponentSnapshots(req api.Context, manifest *types.VMCPManifest, ownerID string, existing []types.VMCPComponent) error {
+func (h *VMCPHandler) loadComponentSnapshots(req api.Context, manifest *types.VMCPManifest, ownerID string, existing []types.VMCPComponent, _ bool, blocked map[string]error) error {
 	for i := range manifest.Components {
 		component := &manifest.Components[i]
 		if component.MCPServerCatalogEntryID == "" {
@@ -537,7 +650,7 @@ func (h *VMCPHandler) loadComponentSnapshots(req api.Context, manifest *types.VM
 		}
 		var entry v1.MCPServerCatalogEntry
 		err := req.Get(&entry, component.MCPServerCatalogEntryID)
-		if err != nil && (previous == nil || !apierrors.IsNotFound(err)) {
+		if err != nil && (blocked != nil || previous == nil || !apierrors.IsNotFound(err)) {
 			return fmt.Errorf("get component catalog entry %q: %w", component.MCPServerCatalogEntryID, err)
 		}
 		if err == nil {
@@ -545,7 +658,30 @@ func (h *VMCPHandler) loadComponentSnapshots(req api.Context, manifest *types.VM
 				return err
 			}
 		}
-		if previous != nil {
+		refresh := previous == nil || blocked != nil
+		var effective types.MCPServerCatalogEntryManifest
+		if refresh {
+			var deployed *types.MCPServerCatalogEntryManifest
+			if previous != nil {
+				deployed = &previous.CatalogEntry.Manifest
+			}
+			effective, err = mcpcatalog.ComponentManifest(req.Context(), req.Storage, &entry, deployed)
+			if err != nil {
+				// Only an invalid assignment blocks a component. A failed check says nothing about the assignment, and
+				// blocking would report success with nothing left to retry it, so it fails the request instead.
+				if !tunnel.IsInvalidReference(err) {
+					return fmt.Errorf("check the tunnel assignment of component %q: %w", entry.Name, err)
+				}
+				err := types.NewErrBadRequest("component %q tunnel assignment: %v", entry.Name, err)
+				if previous == nil || blocked == nil {
+					return err
+				}
+				// Keep the serving snapshot until the destination is approved.
+				blocked[component.ID] = err
+				continue
+			}
+		}
+		if !refresh {
 			component.MCPCatalogID = previous.MCPCatalogID
 			component.CatalogEntry = previous.CatalogEntry
 			component.SourceDigest = previous.SourceDigest
@@ -556,7 +692,7 @@ func (h *VMCPHandler) loadComponentSnapshots(req api.Context, manifest *types.VM
 		} else {
 			component.MCPCatalogID = entry.Spec.MCPCatalogName
 			component.CatalogEntry = types.MCPServerCatalogEntrySnapshot{
-				Manifest:         entry.Spec.Manifest,
+				Manifest:         effective,
 				UnsupportedTools: entry.Spec.UnsupportedTools,
 			}
 			component.SourceDigest = vmcpconfig.SourceDigest(component.CatalogEntry)
@@ -634,10 +770,14 @@ func (*VMCPHandler) Delete(req api.Context) error {
 		return types.NewErrBadRequest("cannot delete vMCP %s synced from a catalog", vmcpID)
 	}
 
-	return req.Delete(&v1.VMCP{
+	if err := req.Delete(&v1.VMCP{
 		Name:      vmcpID,
 		Namespace: req.Namespace(),
-	})
+	}); err != nil {
+		return err
+	}
+	recordProfileSubjectChanges(req, vmcpID, subjectChangeDelete, vMCP.Spec.Manifest.Profiles, nil)
+	return nil
 }
 
 func vmcpConfiguration(components []types.VMCPComponent, secrets map[string]string, policyType types.VMCPConfigurationPolicyType) types.VMCPConfiguration {
@@ -686,12 +826,14 @@ func convertVMCP(vmcp v1.VMCP) types.VMCP {
 	componentStatuses := make([]types.VMCPComponentStatus, 0, len(vmcp.Status.Components))
 	for _, status := range vmcp.Status.Components {
 		componentStatuses = append(componentStatuses, types.VMCPComponentStatus{
-			Name:               status.Name,
-			Ready:              status.Ready,
-			Error:              status.Error,
-			SourceMissing:      status.SourceMissing,
-			NeedsUpdate:        status.NeedsUpdate,
-			ConnectionSnapshot: status.ConnectionSnapshot,
+			Name:                  status.Name,
+			Ready:                 status.Ready,
+			Error:                 status.Error,
+			SourceMissing:         status.SourceMissing,
+			NeedsUpdate:           status.NeedsUpdate,
+			TunnelAssignmentError: status.TunnelAssignmentError,
+			UpdateTunnelName:      status.UpdateTunnelName,
+			ConnectionSnapshot:    status.ConnectionSnapshot,
 		})
 	}
 	return types.VMCP{
@@ -719,10 +861,19 @@ func convertVMCPForInstance(req api.Context, vmcp v1.VMCP, instance *v1.VMCPInst
 	}
 	components = vmcpconfig.EnabledComponents(req.User, vmcp, components)
 	result := convertVMCP(vmcpForUser(req, vmcp))
+	result.Status.SourceMissing = vmcpSourceMissing(vmcp)
 	result.LocalhostCallbackPaths = []string{}
+	result.ConnectionURLComponents = []string{}
 	for _, component := range components {
 		remote := component.CatalogEntry.Manifest.RemoteConfig
-		if remote == nil || !remote.LocalhostCallbackEnabled {
+		if remote == nil {
+			continue
+		}
+		// Same rule ComponentsForInstance uses to require __url, applied to the effective snapshots.
+		if remote.FixedURL == "" && remote.Hostname != "" {
+			result.ConnectionURLComponents = append(result.ConnectionURLComponents, component.ID)
+		}
+		if !remote.LocalhostCallbackEnabled {
 			continue
 		}
 		path := remote.LocalhostCallbackPath

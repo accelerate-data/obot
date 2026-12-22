@@ -139,6 +139,10 @@ func (c *Client) EnsureIdentity(ctx context.Context, id *types.Identity, timezon
 // EnsureIdentityWithRole ensures the given identity exists in the database with the at least the given role, and returns the user associated with it.
 // If the user already exists with a superset of the given role, it will not be updated.
 func (c *Client) EnsureIdentityWithRole(ctx context.Context, id *types.Identity, timezone string, role types2.Role, userLimit UserLimit) (*types.User, error) {
+	// RoleUnknown defers assignment until after sign-in creates the account.
+	if role != types2.RoleUnknown && !role.IsValidUserRole() {
+		return nil, fmt.Errorf("invalid explicit user role %d", role)
+	}
 	var ensured ensuredIdentity
 
 	// A first sign-in may claim an identity that SCIM created by the group lookup ID, which the auth provider is asked
@@ -158,7 +162,7 @@ func (c *Client) EnsureIdentityWithRole(ctx context.Context, id *types.Identity,
 	}
 	user, created := ensured.user, ensured.created
 	if ensured.roleRaised {
-		c.kickUserLifecycleDelivery()
+		c.kickLifecycleEventDelivery()
 	}
 
 	if user.DisabledAt != nil {
@@ -189,7 +193,9 @@ func (c *Client) EnsureIdentityWithRole(ctx context.Context, id *types.Identity,
 			return nil, err
 		}
 
-		if user, err = c.UpdateUser(ctx, true, user, fmt.Sprintf("%d", user.ID)); err != nil {
+		user.Role = provisionedDefaultRole(user.Role, "first sign-in")
+
+		if user, err = c.updateUser(ctx, true, user, fmt.Sprintf("%d", user.ID), true); err != nil {
 			return nil, err
 		}
 	}
@@ -570,9 +576,18 @@ func (c *Client) ensureIdentityUser(ctx context.Context, tx *gorm.DB, mode *scim
 			// We're using an existing user. See if there are any fields that need to be updated.
 			var userChanged bool
 			if !user.Role.HasRole(role) {
-				user.Role = user.Role.SwitchBaseRole(role)
-				userChanged = true
-				roleRaised = true
+				// An explicit role raise must preserve role changes made since the unlocked sign-in read.
+				var current types.User
+				if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+					Select("role").Where("id = ?", user.ID).Take(&current).Error; err != nil {
+					return nil, false, false, fmt.Errorf("failed to lock role for user %d: %w", user.ID, err)
+				}
+				user.Role = current.Role
+				if !user.Role.HasRole(role) {
+					user.Role = user.Role.SwitchBaseRole(role)
+					userChanged = true
+					roleRaised = true
+				}
 			}
 
 			if user.Timezone == "" && timezone != "" {
@@ -615,19 +630,26 @@ func (c *Client) ensureIdentityUser(ctx context.Context, tx *gorm.DB, mode *scim
 				if err := c.encryptUser(ctx, &u); err != nil {
 					return nil, false, false, fmt.Errorf("failed to encrypt user: %w", err)
 				}
-				// The user was read without a lock, so its lifecycle state may be stale. Only lifecycle
-				// operations write that state.
-				if err = tx.Omit(types.UserLifecycleColumns...).Updates(u).Error; err != nil {
+				// Preserve concurrent lifecycle changes, and preserve role changes unless this sign-in
+				// explicitly raised the role from the locked row.
+				omit := types.UserLifecycleColumns
+				if !roleRaised {
+					omit = append(slices.Clone(omit), "role")
+				}
+				if err = tx.Omit(omit...).Updates(u).Error; err != nil {
 					return nil, false, false, err
 				}
 			} else if userChanged {
 				// Only the columns that sign-in owns are written, so that a stale copy of the user, read without a
 				// lock, cannot overwrite a profile that SCIM wrote in the meantime.
-				if err = tx.Model(new(types.User)).Where("id = ?", user.ID).UpdateColumns(map[string]any{
-					"role":            user.Role,
+				columns := map[string]any{
 					"timezone":        user.Timezone,
 					"last_active_day": user.LastActiveDay,
-				}).Error; err != nil {
+				}
+				if roleRaised {
+					columns["role"] = user.Role
+				}
+				if err = tx.Model(new(types.User)).Where("id = ?", user.ID).UpdateColumns(columns).Error; err != nil {
 					return nil, false, false, err
 				}
 			}
@@ -747,6 +769,8 @@ func countUsersTowardLimit(tx *gorm.DB) (int64, error) {
 		// and no auth provider (identities from real sign-ins always have one), because any user can rename themself
 		// to "bootstrap".
 		Where("NOT EXISTS (SELECT 1 FROM identities WHERE identities.user_id = users.id AND identities.auth_provider_name = '' AND identities.auth_provider_namespace = '' AND identities.hashed_provider_user_id = ?)", hash.String(system.BootstrapName)).
+		// Nor do support recovery users, which sign-in creates without a limit.
+		Where("NOT EXISTS (SELECT 1 FROM identities WHERE identities.user_id = users.id AND identities.auth_provider_namespace = ? AND identities.auth_provider_name = ?)", system.DefaultNamespace, system.RecoveryAuthProvider).
 		Where("CAST(users.id AS TEXT) NOT IN (?)", tx.Model(&types.ClaudeEnvironment{}).
 			Select("claude_tag_user_id").Where("claude_tag_user_id <> ''")).
 		Count(&userCount).Error
@@ -1179,6 +1203,14 @@ func (c *Client) getDefaultRole(ctx context.Context) (types2.Role, error) {
 	}
 
 	return defaultRole.Spec.Role, nil
+}
+
+func provisionedDefaultRole(role types2.Role, source string) types2.Role {
+	if role.IsValidUserRole() {
+		return role
+	}
+	slog.Warn("Unsupported default user role, assigning Standard", "role", role, "source", source)
+	return types2.RoleBasic
 }
 
 // identityEncryptedColumns returns the columns that encryptIdentity writes, with identity's values, for an update that

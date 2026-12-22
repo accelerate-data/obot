@@ -535,3 +535,202 @@ func assertMCPTunnelPreview(t *testing.T, preview string, fullToken []byte) {
 		t.Fatal("preview does not match the first 16 token bytes")
 	}
 }
+
+func TestMCPTunnelHandlerProtectsSavedAssignments(t *testing.T) {
+	const (
+		tunnelName = "mt1office"
+		source     = "https://example.com/catalog"
+		target     = "https://inventory.internal/mcp"
+	)
+	_, credential, err := tunnelpkg.NewCredential()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentialID, err := tunnelpkg.CredentialID(credential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := &v1.MCPCatalog{
+		Name:      "default",
+		Namespace: system.DefaultNamespace,
+	}
+	catalog.SetSources([]string{source})
+	tunnel := &v1.MCPTunnel{
+		Name:      tunnelName,
+		Namespace: system.DefaultNamespace,
+		Spec: v1.MCPTunnelSpec{
+			Manifest: types.MCPTunnelManifest{
+				DisplayName: "Office",
+				AllowedURLs: []string{"https://inventory.internal/*"},
+			},
+			Credential:   credential,
+			CredentialID: credentialID,
+		},
+	}
+	assigned := func(revision string) *v1.MCPServerCatalogEntry {
+		return &v1.MCPServerCatalogEntry{
+			Name:        "mcp1z-inventory",
+			Namespace:   system.DefaultNamespace,
+			Annotations: map[string]string{v1.CatalogEntryTunnelSourceRevisionAnnotation: revision},
+			Spec: v1.MCPServerCatalogEntrySpec{
+				MCPCatalogName: catalog.Name,
+				SourceURL:      source,
+				Manifest: types.MCPServerCatalogEntryManifest{
+					Name:         "Inventory MCP",
+					EntryKey:     "inventory",
+					Runtime:      types.RuntimeRemote,
+					RemoteConfig: &types.RemoteCatalogConfig{FixedURL: target},
+				},
+				TunnelAssignment: &v1.CatalogEntryTunnelAssignment{
+					SourceURL:   source,
+					EntryKey:    "inventory",
+					TunnelName:  tunnelName,
+					ExpectedURL: target,
+				},
+			},
+		}
+	}
+	handler := NewMCPTunnelHandler(nil)
+	path := "/api/mcp-tunnels/" + tunnelName
+	requireBadRequest := func(t *testing.T, err error, wantMessagePart string) {
+		t.Helper()
+		var errHTTP *types.ErrHTTP
+		if !errors.As(err, &errHTTP) || errHTTP.Code != http.StatusBadRequest {
+			t.Fatalf("error = %v, want a 400", err)
+		}
+		if !strings.Contains(errHTTP.Message, wantMessagePart) {
+			t.Fatalf("message = %q, want containing %q", errHTTP.Message, wantMessagePart)
+		}
+	}
+
+	t.Run("a current assignment blocks delete and narrowing", func(t *testing.T) {
+		storage := newMCPTunnelTestStorage(tunnel.DeepCopy(), catalog.DeepCopy(), assigned(catalog.TunnelSourceRevision(source)))
+
+		_, _, err := callMCPTunnelHandler(t, storage, http.MethodDelete, path, tunnelName, "", handler.Delete)
+		requireBadRequest(t, err, "Inventory MCP")
+
+		_, _, err = callMCPTunnelHandler(t, storage, http.MethodPut, path, tunnelName, `{
+			"displayName":"Office",
+			"allowedURLs":["https://replacement.internal/mcp"]
+		}`, handler.Update)
+		requireBadRequest(t, err, "saved assignment")
+
+		if _, _, err := callMCPTunnelHandler(t, storage, http.MethodPut, path, tunnelName, `{
+			"displayName":"Office",
+			"allowedURLs":["*.internal"]
+		}`, handler.Update); err != nil {
+			t.Fatalf("Update() that still allows the approved URL error = %v", err)
+		}
+	})
+
+	t.Run("an assignment that is not current does not", func(t *testing.T) {
+		storage := newMCPTunnelTestStorage(tunnel.DeepCopy(), catalog.DeepCopy(), assigned("an-earlier-configuration"))
+
+		request := httptest.NewRequest(http.MethodDelete, path, nil)
+		request.SetPathValue("id", tunnelName)
+		if err := handler.Delete(api.Context{
+			ResponseWriter: httptest.NewRecorder(),
+			Request:        request,
+			Storage:        storage,
+		}); err != nil {
+			t.Fatalf("Delete() with only a stale assignment error = %v", err)
+		}
+	})
+}
+
+// newDeployedSnapshotStorage stores a tunnel and a vMCP whose component snapshot still routes through it after its
+// source catalog entry has been deleted.
+func newDeployedSnapshotStorage(t *testing.T) *mcpTunnelTestStorage {
+	t.Helper()
+	_, credential, err := tunnelpkg.NewCredential()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newMCPTunnelTestStorage(
+		&v1.MCPTunnel{
+			Name:      "mt1office",
+			Namespace: system.DefaultNamespace,
+			Spec: v1.MCPTunnelSpec{
+				Manifest: types.MCPTunnelManifest{
+					DisplayName: "Office",
+					AllowedURLs: []string{"https://inventory.internal/*"},
+				},
+				Credential: credential,
+			},
+		},
+		&v1.VMCP{
+			Name:      "bundle",
+			Namespace: system.DefaultNamespace,
+			Spec: v1.VMCPSpec{Manifest: types.VMCPManifest{Components: []types.VMCPComponent{{
+				ID:                      "inventory",
+				MCPServerCatalogEntryID: "deleted-entry",
+				CatalogEntry: types.MCPServerCatalogEntrySnapshot{Manifest: types.MCPServerCatalogEntryManifest{
+					Runtime: types.RuntimeRemote,
+					RemoteConfig: &types.RemoteCatalogConfig{
+						FixedURL:   "https://inventory.internal/mcp",
+						TunnelName: "mt1office",
+					},
+				}},
+			}}}},
+		},
+	)
+}
+
+func requireMCPTunnelBadRequest(t *testing.T, err error, wantMessagePart string) {
+	t.Helper()
+	var errHTTP *types.ErrHTTP
+	if !errors.As(err, &errHTTP) || errHTTP.Code != http.StatusBadRequest {
+		t.Fatalf("error = %v, want a 400", err)
+	}
+	if !strings.Contains(errHTTP.Message, wantMessagePart) {
+		t.Fatalf("message = %q, want containing %q", errHTTP.Message, wantMessagePart)
+	}
+}
+
+func TestTunnelDeleteBlockedByDeployedSnapshot(t *testing.T) {
+	storage := newDeployedSnapshotStorage(t)
+	request := httptest.NewRequest(http.MethodDelete, "/api/mcp-tunnels/mt1office", nil)
+	request.SetPathValue("id", "mt1office")
+	err := NewMCPTunnelHandler(nil).Delete(api.Context{
+		ResponseWriter: httptest.NewRecorder(),
+		Request:        request,
+		Storage:        storage,
+	})
+	requireMCPTunnelBadRequest(t, err, "vMCP bundle component inventory")
+
+	if err := storage.Get(t.Context(), kclient.ObjectKey{Namespace: system.DefaultNamespace, Name: "mt1office"}, &v1.MCPTunnel{}); err != nil {
+		t.Fatalf("tunnel was deleted despite a deployed snapshot: %v", err)
+	}
+}
+
+func TestTunnelNarrowBlockedByDeployedSnapshot(t *testing.T) {
+	storage := newDeployedSnapshotStorage(t)
+	_, _, err := callMCPTunnelHandler(t, storage, http.MethodPut, "/api/mcp-tunnels/mt1office", "mt1office",
+		`{"displayName":"Office","allowedURLs":["https://replacement.internal/*"]}`, NewMCPTunnelHandler(nil).Update)
+	requireMCPTunnelBadRequest(t, err, `vMCP bundle component inventory (target "https://inventory.internal/mcp")`)
+
+	if _, _, err := callMCPTunnelHandler(t, storage, http.MethodPut, "/api/mcp-tunnels/mt1office", "mt1office",
+		`{"displayName":"Office","allowedURLs":["*.internal"]}`, NewMCPTunnelHandler(nil).Update); err != nil {
+		t.Fatalf("Update() that still allows the deployed target error = %v", err)
+	}
+}
+
+// TestTunnelUpdateAllowsEditWithAlreadyExcludedRoute checks that a route the tunnel already excludes, such as one left
+// by an older version that did not block narrowing past deployed snapshots, does not block every edit of the tunnel.
+// Only a route the update would newly exclude does.
+func TestTunnelUpdateAllowsEditWithAlreadyExcludedRoute(t *testing.T) {
+	storage := newDeployedSnapshotStorage(t)
+	var tunnel v1.MCPTunnel
+	if err := storage.Get(t.Context(), kclient.ObjectKey{Namespace: system.DefaultNamespace, Name: "mt1office"}, &tunnel); err != nil {
+		t.Fatal(err)
+	}
+	tunnel.Spec.Manifest.AllowedURLs = []string{"https://replacement.internal/*"}
+	if err := storage.Update(t.Context(), &tunnel); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := callMCPTunnelHandler(t, storage, http.MethodPut, "/api/mcp-tunnels/mt1office", "mt1office",
+		`{"displayName":"Renamed office","allowedURLs":["https://replacement.internal/*"]}`, NewMCPTunnelHandler(nil).Update); err != nil {
+		t.Fatalf("Update() of a tunnel that already excluded the deployed target error = %v", err)
+	}
+}

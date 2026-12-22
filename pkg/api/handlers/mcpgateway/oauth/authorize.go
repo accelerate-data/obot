@@ -19,9 +19,10 @@ import (
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/api"
 	"github.com/obot-platform/obot/pkg/api/handlers"
-	gatewayclient "github.com/obot-platform/obot/pkg/gateway/client"
+	"github.com/obot-platform/obot/pkg/gateway/client"
 	gatewaytypes "github.com/obot-platform/obot/pkg/gateway/types"
 	"github.com/obot-platform/obot/pkg/mcp"
+	"github.com/obot-platform/obot/pkg/principal"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
 	"golang.org/x/oauth2"
@@ -216,7 +217,7 @@ func (h *handler) authorize(req api.Context) error {
 		}
 
 		for s := range strings.SplitSeq(scope, " ") {
-			if _, ok := scopes[s]; s != "" && (ok || strings.HasPrefix(s, gatewayclient.UpstreamOAuthScopePrefix)) {
+			if _, ok := scopes[s]; s != "" && (ok || strings.HasPrefix(s, client.UpstreamOAuthScopePrefix)) {
 				supported = append(supported, s)
 			}
 		}
@@ -613,6 +614,17 @@ func (h *handler) oauthCallback(req api.Context) error {
 		return fmt.Errorf("failed to get pending state: %w", err)
 	}
 
+	// An administrator's authorization of a vMCP's preconfigured OAuth grant is completed for the vMCP, never for whoever
+	// holds the state, and only by its administrator.
+	if principal.IsPreconfiguredOAuthOwner(pending.UserID) {
+		return h.oauthChecker.preconfiguredOAuthCallback(req, pending)
+	}
+	// A user's upstream account through an agent is stored for the pair of the agent and the user, never for whoever
+	// holds the state, and only by that user.
+	if principal.IsDelegatedOwner(pending.UserID) {
+		return h.oauthChecker.completeDelegatedSetupCallback(req, pending)
+	}
+
 	if err := h.oauthChecker.validateCapturedCallback(req, pending); err != nil {
 		if localLoginState(pending) {
 			// Report validation failures to the waiting CLI without consuming state.
@@ -641,7 +653,7 @@ func (h *handler) oauthCallback(req api.Context) error {
 
 		_, claimedMCPID, err := h.oauthChecker.stateMgr.createToken(req.Context(), req.URL.Query().Get("state"), req.URL.Query().Get("code"), req.URL.Query().Get("error"), req.URL.Query().Get("error_description"))
 		if err != nil && claimedMCPID == "" {
-			if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, gatewayclient.ErrMCPOAuthPendingStateInvalid) {
+			if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, client.ErrMCPOAuthPendingStateInvalid) {
 				return types.NewErrBadRequest("authentication attempt already consumed")
 			}
 
@@ -667,7 +679,7 @@ func (h *handler) oauthCallback(req api.Context) error {
 		// The fork's claim reports an expired or already-claimed state with this
 		// sentinel; answer it with the same generic 400 as an unknown state so
 		// the callback never echoes the state or code back.
-		if errors.Is(err, gatewayclient.ErrMCPOAuthPendingStateInvalid) {
+		if errors.Is(err, client.ErrMCPOAuthPendingStateInvalid) {
 			return types.NewErrBadRequest(invalidStaticOAuthCredentialTestMessage)
 		}
 
@@ -709,7 +721,7 @@ func (h *handler) oauthCallback(req api.Context) error {
 				return nil
 			}
 		}
-		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, gatewayclient.ErrMCPOAuthPendingStateInvalid) {
+		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, client.ErrMCPOAuthPendingStateInvalid) {
 			return types.NewErrBadRequest(invalidStaticOAuthCredentialTestMessage)
 		}
 		if cbErr != nil {
@@ -809,7 +821,7 @@ func (h *handler) maybeHandleStaticOAuthTestCallback(req api.Context) (bool, err
 		return false, nil
 	}
 	pending, err = h.oauthChecker.stateMgr.gatewayClient.ClaimMCPStaticOAuthTest(req.Context(), state)
-	if errors.Is(err, gatewayclient.ErrMCPStaticOAuthTestInvalid) {
+	if errors.Is(err, client.ErrMCPStaticOAuthTestInvalid) {
 		return true, types.NewErrBadRequest(invalidStaticOAuthCredentialTestMessage)
 	} else if err != nil {
 		return true, errors.New("failed to claim static OAuth credential test")
@@ -840,7 +852,7 @@ func (h *handler) maybeHandleStaticOAuthTestCallback(req api.Context) (bool, err
 	// popup leaves a terminal result rather than a claim the user has to wait out.
 	completionContext, cancelCompletion := context.WithTimeout(context.WithoutCancel(req.Context()), staticOAuthTestCompletionTimeout)
 	defer cancelCompletion()
-	if err := h.oauthChecker.stateMgr.gatewayClient.CompleteMCPStaticOAuthTest(completionContext, state, status, failure); errors.Is(err, gatewayclient.ErrMCPStaticOAuthTestInvalid) {
+	if err := h.oauthChecker.stateMgr.gatewayClient.CompleteMCPStaticOAuthTest(completionContext, state, status, failure); errors.Is(err, client.ErrMCPStaticOAuthTestInvalid) {
 		return true, types.NewErrBadRequest(invalidStaticOAuthCredentialTestMessage)
 	} else if err != nil {
 		return true, errors.New("failed to complete static OAuth credential test")

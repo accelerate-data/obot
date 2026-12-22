@@ -16,6 +16,7 @@ const (
 	RuntimeOpenAPI       Runtime = "openapi"
 	RuntimeRemote        Runtime = "remote"
 	RuntimeVMCP          Runtime = "vmcp"
+	RuntimeBuiltin       Runtime = "builtin"
 
 	// RuntimeComposite is retained only to identify legacy resources during migration.
 	RuntimeComposite Runtime = "composite"
@@ -86,7 +87,7 @@ type ContainerizedRuntimeConfig struct {
 	Args                  []string `json:"args,omitempty"`                  // Optional: Container arguments
 	Port                  int      `json:"port"`                            // Required: Container port
 	Path                  string   `json:"path"`                            // Required: HTTP path for MCP endpoint
-	HealthzPath           string   `json:"healthzPath,omitempty"`           // Optional: HTTP path to check for readiness instead of probing the MCP endpoint
+	HealthzPath           string   `json:"healthzPath,omitempty"`           // Optional: HTTP path whose check decides readiness; the MCP endpoint is then probed only to choose the Host header
 	EgressDomains         []string `json:"egressDomains,omitempty"`         // Optional: Empty means allow all, otherwise allow only the listed domains when network policy enforcement is enabled
 	DenyAllEgress         *bool    `json:"denyAllEgress,omitempty"`         // Optional: Deny all egress when network policy enforcement is enabled
 	StartupTimeoutSeconds int      `json:"startupTimeoutSeconds,omitempty"` // Optional: Timeout to start and connect to the MCP server, in seconds. Defaults to 60s, max 600s.
@@ -96,11 +97,12 @@ type ContainerizedRuntimeConfig struct {
 type RemoteRuntimeConfig struct {
 	LocalhostCallbackEnabled bool   `json:"localhostCallbackEnabled,omitempty"`
 	LocalhostCallbackPath    string `json:"localhostCallbackPath,omitempty"`
-	URL                      string `json:"url"`                   // Required: Full URL to remote MCP server
-	TunnelName               string `json:"tunnelName,omitempty"`  // Optional: MCPTunnel used to reach the remote MCP server
-	IsTemplate               bool   `json:"isTemplate"`            // Optional: Whether the URL is a template
-	URLTemplate              string `json:"urlTemplate,omitempty"` // URL template for user URLs
-	Hostname                 string `json:"hostname,omitempty"`    // Optional: Hostname constraint the URL conforms to
+	URL                      string `json:"url"`                      // Required: Full URL to remote MCP server
+	TunnelName               string `json:"tunnelName,omitempty"`     // Optional: MCPTunnel used to reach the remote MCP server
+	TunnelRequired           bool   `json:"tunnelRequired,omitempty"` // Optional: connections are refused until TunnelName is set
+	IsTemplate               bool   `json:"isTemplate"`               // Optional: Whether the URL is a template
+	URLTemplate              string `json:"urlTemplate,omitempty"`    // URL template for user URLs
+	Hostname                 string `json:"hostname,omitempty"`       // Optional: Hostname constraint the URL conforms to
 	// Deprecated: retained only to migrate stored server configuration to Config.
 	DeprecatedHeaders   []MCPHeader `json:"headers,omitempty"`
 	StaticOAuthRequired bool        `json:"staticOAuthRequired,omitempty"` // Indicates static OAuth is required
@@ -112,6 +114,7 @@ type RemoteCatalogConfig struct {
 	LocalhostCallbackPath    string `json:"localhostCallbackPath,omitempty"`
 	FixedURL                 string `json:"fixedURL,omitempty"`            // Fixed URL for all instances
 	TunnelName               string `json:"tunnelName,omitempty"`          // Optional: MCPTunnel used to reach the remote MCP server
+	TunnelRequired           bool   `json:"tunnelRequired,omitempty"`      // Optional: connections are refused until TunnelName is set
 	URLTemplate              string `json:"urlTemplate,omitempty"`         // URL template for user URLs
 	Hostname                 string `json:"hostname,omitempty"`            // Required hostname for user URLs
 	StaticOAuthRequired      bool   `json:"staticOAuthRequired,omitempty"` // Indicates static OAuth configuration is required
@@ -376,7 +379,7 @@ func (m MCPServerManifest) ValidateConfig() error {
 	}
 	for _, config := range m.Config {
 		if config.Usage == Header {
-			if _, reserved := CanonicalObotHeader(config.Key); reserved {
+			if _, reserved := ReservedObotHeader(config.Key); reserved {
 				return fmt.Errorf("config key %q is reserved for injectObotHeaders", config.Key)
 			}
 		}
@@ -772,6 +775,7 @@ func (m MCPServerManifest) ConvertToCatalogEntry() MCPServerCatalogEntryManifest
 			catalogManifest.RemoteConfig = &RemoteCatalogConfig{
 				FixedURL:                 m.RemoteConfig.URL,
 				TunnelName:               m.RemoteConfig.TunnelName,
+				TunnelRequired:           m.RemoteConfig.TunnelRequired,
 				URLTemplate:              m.RemoteConfig.URLTemplate,
 				Hostname:                 m.RemoteConfig.Hostname,
 				StaticOAuthRequired:      m.RemoteConfig.StaticOAuthRequired,
@@ -822,6 +826,8 @@ func MapCatalogEntryToServer(catalogEntry MCPServerCatalogEntryManifest, userURL
 			}
 		}
 		serverManifest.OpenAPIConfig = catalogConfiguration.OpenAPIConfig
+	case RuntimeBuiltin:
+		// The built-in runtime has no deployment configuration.
 	case RuntimeUVX:
 		if catalogEntry.UVXConfig == nil {
 			return serverManifest, RuntimeValidationError{
@@ -885,7 +891,8 @@ func MapCatalogEntryToServer(catalogEntry MCPServerCatalogEntryManifest, userURL
 		}
 
 		remoteConfig := &RemoteRuntimeConfig{
-			TunnelName: catalogEntry.RemoteConfig.TunnelName,
+			TunnelName:     catalogEntry.RemoteConfig.TunnelName,
+			TunnelRequired: catalogEntry.RemoteConfig.TunnelRequired,
 		}
 
 		switch {
@@ -987,6 +994,31 @@ func ValidateURLHostname(u string, hostname string) error {
 			Field:   "userURL",
 			Message: fmt.Sprintf("URL hostname '%s' does not match required hostname '%s'", urlHostname, hostname),
 		}
+	}
+	return nil
+}
+
+// ValidateRequiredTunnel blocks a required remote route from falling back to direct access. A nil config requires
+// no tunnel.
+func (c *RemoteCatalogConfig) ValidateRequiredTunnel() error {
+	if c == nil {
+		return nil
+	}
+	return validateRequiredTunnel(c.TunnelRequired, c.TunnelName)
+}
+
+// ValidateRequiredTunnel blocks a required remote route from falling back to direct access. A nil config requires
+// no tunnel.
+func (c *RemoteRuntimeConfig) ValidateRequiredTunnel() error {
+	if c == nil {
+		return nil
+	}
+	return validateRequiredTunnel(c.TunnelRequired, c.TunnelName)
+}
+
+func validateRequiredTunnel(required bool, tunnelName string) error {
+	if required && strings.TrimSpace(tunnelName) == "" {
+		return NewErrBadRequest("MCP tunnel assignment required")
 	}
 	return nil
 }

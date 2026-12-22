@@ -24,13 +24,15 @@ import (
 	gclient "github.com/obot-platform/obot/pkg/gateway/client"
 	"github.com/obot-platform/obot/pkg/git"
 	"github.com/obot-platform/obot/pkg/gitcredential"
+	"github.com/obot-platform/obot/pkg/imageregistry"
 	"github.com/obot-platform/obot/pkg/mcp"
 	catalogvalidation "github.com/obot-platform/obot/pkg/mcpcatalog"
 	"github.com/obot-platform/obot/pkg/openapi"
+	"github.com/obot-platform/obot/pkg/principal"
 	"github.com/obot-platform/obot/pkg/safehttp"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
-	"github.com/obot-platform/obot/pkg/subjectgroups"
 	"github.com/obot-platform/obot/pkg/system"
+	"github.com/obot-platform/obot/pkg/tunnel"
 	"github.com/obot-platform/obot/pkg/version"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -72,6 +74,7 @@ type Handler struct {
 	maxRepoSizeMB             int
 	defaultCatalogPath        string
 	defaultSystemCatalogPath  string
+	imageRegistry             string
 	httpClient                *http.Client
 	gatewayClient             *gclient.Client
 	accessControlRuleHelper   *accesscontrolrule.Helper
@@ -95,7 +98,25 @@ type userInfo struct {
 // the controller schedules the next periodic sync once it starts.
 type discardResponse struct{}
 
-func New(defaultCatalogPath, defaultSystemCatalogPath string, gatewayClient *gclient.Client, accessControlRuleHelper *accesscontrolrule.Helper, mcpSessionManager *mcp.SessionManager, maxRepoSizeMB int) *Handler {
+// sourceEntryKey identifies the entry Git defines for a key within one source.
+type sourceEntryKey struct {
+	source, entryKey string
+}
+
+// tunnelAssignmentMove carries a renamed entry's assignment from the object Git replaced to the one that replaced it.
+type tunnelAssignmentMove struct {
+	from, to   kclient.ObjectKey
+	assignment v1.CatalogEntryTunnelAssignment
+	revision   string
+}
+
+// uncachedReads reads from storage rather than the controller's cache, so a check made under the tunnel policy lock
+// sees what the previous holder of the lock wrote.
+type uncachedReads struct {
+	kclient.Client
+}
+
+func New(defaultCatalogPath, defaultSystemCatalogPath, imageRegistry string, gatewayClient *gclient.Client, accessControlRuleHelper *accesscontrolrule.Helper, mcpSessionManager *mcp.SessionManager, maxRepoSizeMB int) *Handler {
 	remoteURLValidationConfig := mcpSessionManager.RemoteMCPURLValidationConfig()
 	validationOptions := mcpSessionManager.ValidationOptions()
 	safeHTTPOptions := remoteURLValidationConfig.SafeHTTPOptions()
@@ -104,6 +125,7 @@ func New(defaultCatalogPath, defaultSystemCatalogPath string, gatewayClient *gcl
 		maxRepoSizeMB:             maxRepoSizeMB,
 		defaultCatalogPath:        defaultCatalogPath,
 		defaultSystemCatalogPath:  defaultSystemCatalogPath,
+		imageRegistry:             imageRegistry,
 		gatewayClient:             gatewayClient,
 		httpClient:                safehttp.NewClient(safeHTTPOptions),
 		accessControlRuleHelper:   accessControlRuleHelper,
@@ -123,7 +145,7 @@ func (h *Handler) Sync(req router.Request, resp router.Response) error {
 	validationOptions := h.remoteURLValidationConfig
 	validationOptions.ResourceMaximums = maximums
 
-	requested := mcpCatalog.Annotations[v1.MCPCatalogSyncAnnotation] == "true"
+	requested := mcpCatalog.Annotations[v1.MCPCatalogSyncAnnotation] != ""
 	// A catalog and a system catalog are both named "default", so qualify the key.
 	startupKey := "mcpcatalog/" + mcpCatalog.Namespace + "/" + mcpCatalog.Name
 	_, syncedSinceStart := h.startupSynced.Load(startupKey)
@@ -162,9 +184,14 @@ func (h *Handler) Sync(req router.Request, resp router.Response) error {
 
 	toAdd := make([]kclient.Object, 0)
 	versionSkippedRefs := make(map[string]struct{})
+	duplicateKeys := make(map[sourceEntryKey]struct{})
 	mcpCatalog.Status.SyncErrors = make(map[string]string)
 
 	for _, sourceURL := range mcpCatalog.Spec.SourceURLs {
+		if mcp.SourceIDForURL(sourceURL) == mcp.ObotCatalogSourceID {
+			addSyncError(mcpCatalog.Status.SyncErrors, sourceURL, fmt.Sprintf("catalog source ID %q is reserved", mcp.ObotCatalogSourceID))
+			continue
+		}
 		credentialID := mcpCatalog.Spec.SourceURLGitCredentialIDs[sourceURL]
 		token, err := gitcredential.ResolveOrReveal(req.Ctx, req.Client, h.gatewayClient, mcpCatalog.Namespace, credentialID, sourceURL, mcpCatalog.Name, CatalogCredentialToolName)
 		if errors.Is(err, gitcredential.ErrLegacyCredential) {
@@ -175,8 +202,9 @@ func (h *Handler) Sync(req router.Request, resp router.Response) error {
 			mcpCatalog.Status.SyncErrors[sourceURL] = err.Error()
 			continue
 		}
-		objs, skippedRefs, err := h.readMCPCatalog(req.Ctx, mcpCatalog.Name, sourceURL, token, validationOptions)
+		objs, skippedRefs, duplicates, err := h.readMCPCatalogEntries(req.Ctx, mcpCatalog.Name, sourceURL, token, validationOptions)
 		maps.Copy(versionSkippedRefs, skippedRefs)
+		maps.Copy(duplicateKeys, duplicates)
 		if err != nil {
 			slog.Warn("Catalog source is incomplete; skipping invalid entries and retaining missing entries", "source", sourceURL, "error", err)
 			mcpCatalog.Status.SyncErrors[sourceURL] = err.Error()
@@ -202,12 +230,39 @@ func (h *Handler) Sync(req router.Request, resp router.Response) error {
 	for sourceURL, errMsg := range staticConfigurationErrors {
 		addSyncError(mcpCatalog.Status.SyncErrors, sourceURL, errMsg)
 	}
-	toAdd, retainedVMCPs, vmcpErrors, err := h.prepareCatalogVMCPs(req.Ctx, req.Client, mcpCatalog, toAdd, versionSkippedRefs)
+	// Entries removed from complete reads cannot be referenced, even though they are only
+	// deleted once the whole sync succeeds.
+	var removedEntries map[string]struct{}
+	if len(mcpCatalog.Status.SyncErrors) == 0 {
+		removed, err := removedCatalogEntries(req.Ctx, req.Client, mcpCatalog, toAdd)
+		if err != nil {
+			return err
+		}
+		removedEntries = make(map[string]struct{}, len(removed))
+		for _, entry := range removed {
+			removedEntries[entry.Name] = struct{}{}
+		}
+	}
+	routeErrors := make(map[string]string)
+	toAdd, retainedVMCPs, vmcpErrors, err := h.prepareCatalogVMCPs(req.Ctx, req.Client, mcpCatalog, toAdd, versionSkippedRefs, removedEntries, routeErrors)
 	if err != nil {
 		return err
 	}
 	for sourceURL, errMsg := range vmcpErrors {
 		addSyncError(mcpCatalog.Status.SyncErrors, sourceURL, errMsg)
+	}
+
+	// An invalid route keeps its affected vMCP in retainedVMCPs. The Git
+	// source is still complete, so unrelated removals can be reconciled.
+	incompleteSource := len(mcpCatalog.Status.SyncErrors) > 0
+	for sourceURL, errMsg := range routeErrors {
+		addSyncError(mcpCatalog.Status.SyncErrors, sourceURL, errMsg)
+	}
+
+	// The moves are planned before reconcile and apply, and written once apply has created the new objects.
+	moves, err := clearSupersededTunnelAssignments(req.Ctx, req.Client, mcpCatalog, toAdd, duplicateKeys)
+	if err != nil {
+		return fmt.Errorf("failed to clear superseded tunnel assignments: %w", err)
 	}
 
 	if err := req.Client.Status().Update(req.Ctx, mcpCatalog); err != nil {
@@ -236,12 +291,38 @@ func (h *Handler) Sync(req router.Request, resp router.Response) error {
 				return fmt.Errorf("failed to update catalog status: %w", err)
 			}
 		}
-		if forceSync {
+		moved, err := h.moveTunnelAssignments(req.Ctx, req.Client, mcpCatalog, moves)
+		if err != nil {
+			return fmt.Errorf("failed to move tunnel assignments to renamed entries: %w", err)
+		}
+		// Missing entries cannot be reconciled safely from a partial desired set, and a vMCP
+		// retained after an error or refusal may still snapshot them. Deleting after the apply
+		// keeps a vMCP that moves to another entry from briefly referencing a deleted one. A route
+		// error leaves the source complete: the vMCP it holds back is retained, and its entries are
+		// detached rather than deleted.
+		if !incompleteSource && len(refused) == 0 {
+			// The old object of a renamed entry holds its assignment until the move takes it, so it is kept this pass:
+			// deleting or detaching it first would leave a moment with no assignment, when a tunnel change could pass its
+			// checks, and would lose an administrator's change made before the move.
+			kept := slices.Clone(toAdd)
+			for _, move := range moves {
+				kept = append(kept, &v1.MCPServerCatalogEntry{Name: move.from.Name, Namespace: move.from.Namespace})
+			}
+			if err := reconcileRemovedEntries(req.Ctx, req.Client, mcpCatalog, kept, retainedVMCPs); err != nil {
+				return err
+			}
+		}
+		// A full sync kept the old objects of moved assignments; sync again so it removes them now that they hold none.
+		resync := moved && !incompleteSource
+		if forceSync || resync {
 			delete(mcpCatalog.Annotations, v1.MCPCatalogSyncAnnotation)
 			if mcpCatalog.Annotations == nil {
 				mcpCatalog.Annotations = make(map[string]string, 1)
 			}
 			mcpCatalog.Annotations[forceSyncStartupAnnotation] = startupSyncGeneration
+			if resync {
+				mcpCatalog.Annotations[v1.MCPCatalogSyncAnnotation] = "true"
+			}
 			if err := req.Client.Update(req.Ctx, mcpCatalog); err != nil {
 				return fmt.Errorf("failed to update catalog: %w", err)
 			}
@@ -260,14 +341,11 @@ func (h *Handler) Sync(req router.Request, resp router.Response) error {
 	defer releaseCatalogMutationLock()
 
 	// Missing entries cannot be reconciled safely from a partial desired set.
-	if len(mcpCatalog.Status.SyncErrors) > 0 {
+	if incompleteSource {
 		slog.Info("Applying MCP catalog entries without reconciling missing entries due to source errors", "catalog", mcpCatalog.Name, "entries", len(toAdd), "sourceErrors", len(mcpCatalog.Status.SyncErrors))
 		return applyObjects()
 	}
 
-	if err := reconcileRemovedEntries(req.Ctx, req.Client, mcpCatalog, toAdd); err != nil {
-		return err
-	}
 	if err := reconcileRemovedVMCPs(req.Ctx, req.Client, mcpCatalog, toAdd, retainedVMCPs); err != nil {
 		return err
 	}
@@ -403,33 +481,238 @@ func filterConflictingCatalogEntries(ctx context.Context, c kclient.Client, name
 	return result, errsBySourceURL, nil
 }
 
-func reconcileRemovedEntries(ctx context.Context, c kclient.Client, catalog *v1.MCPCatalog, desired []kclient.Object) error {
+// clearSupersededTunnelAssignments clears the saved tunnel assignment of every stored entry that the entries about to be
+// applied no longer correspond to, and returns the assignments of renamed entries, which are moved to the replacement
+// instead. It takes the final list, after conflicting and failed entries were dropped, because an entry that is never
+// applied is no evidence about the stored one.
+//
+// An entry is named from its display name alone, so entries can share an object name, and apply writes them in order:
+// the object ends up as the last of them, which is the only entry a saved assignment can still belong to. An
+// assignment approved for another would stop counting as current, and come back if that entry later went away. Git
+// also renames an entry by replacing its object, and the old object stays until a sync that parsed the whole source
+// removes it, which a partial sync skips. Git now defining an assignment's source and key under another object name
+// is positive evidence that the object was superseded. Only that evidence is used: an entry missing from a partial
+// sync is not one, and keeps its assignment.
+//
+// The approval is for the source and key, not the object name, so a rename keeps it. The move does not approve
+// anything new: the assignment still names the URL it was approved for, and stops counting if Git changed that URL.
+func clearSupersededTunnelAssignments(ctx context.Context, c kclient.Client, catalog *v1.MCPCatalog, objs []kclient.Object, duplicateKeys map[sourceEntryKey]struct{}) ([]tunnelAssignmentMove, error) {
+	appliedLast := make(map[kclient.ObjectKey]sourceEntryKey)
+	desiredNames := make(map[sourceEntryKey]map[string]struct{})
+	for _, obj := range objs {
+		if entry, ok := obj.(*v1.MCPServerCatalogEntry); ok {
+			ref := sourceEntryKey{entry.Spec.SourceURL, entry.Spec.Manifest.EntryKey}
+			appliedLast[kclient.ObjectKeyFromObject(entry)] = ref
+			if desiredNames[ref] == nil {
+				desiredNames[ref] = make(map[string]struct{})
+			}
+			desiredNames[ref][entry.Name] = struct{}{}
+		}
+	}
+
+	var (
+		existingEntries v1.MCPServerCatalogEntryList
+		moves           []tunnelAssignmentMove
+	)
+	if err := c.List(ctx, &existingEntries, kclient.InNamespace(catalog.Namespace)); err != nil {
+		return nil, err
+	}
+	holdsAssignment := make(map[kclient.ObjectKey]bool, len(existingEntries.Items))
+	for i := range existingEntries.Items {
+		holdsAssignment[kclient.ObjectKeyFromObject(&existingEntries.Items[i])] = existingEntries.Items[i].Spec.TunnelAssignment != nil
+	}
+	for i := range existingEntries.Items {
+		stored := &existingEntries.Items[i]
+		assignment := stored.Spec.TunnelAssignment
+		if assignment == nil || !stored.IsGitManaged() {
+			continue
+		}
+		ref := sourceEntryKey{assignment.SourceURL, assignment.EntryKey}
+		key := kclient.ObjectKeyFromObject(stored)
+		last, applied := appliedLast[key]
+		_, duplicated := duplicateKeys[ref]
+		switch {
+		case applied && last == ref:
+			continue
+		case !applied && (duplicated || len(desiredNames[ref]) == 0):
+			// A key the source defines twice is not defined by Git at all: the reader kept one entry for it by file
+			// order, which says nothing about which one was meant.
+			continue
+		}
+		// Git renamed the entry. When the same commit gives the old name to another entry, apply reuses the old object
+		// for it, so the assignment cannot stay there; it still moves, unless the replacement holds an assignment of its
+		// own. That is a swap of two assigned entries, whose moves would overwrite each other, so both are cleared. An
+		// assignment that is no longer current, for a source that was removed and added again, is not moved, so the
+		// rename cannot bring it back.
+		if to, ok := renamedTo(key, ref, desiredNames, appliedLast); ok && !duplicated && catalog.CurrentTunnelAssignment(stored) != nil &&
+			(!applied || !holdsAssignment[to]) {
+			moves = append(moves, tunnelAssignmentMove{
+				from:       key,
+				to:         to,
+				assignment: *assignment,
+				revision:   stored.Annotations[v1.CatalogEntryTunnelSourceRevisionAnnotation],
+			})
+			continue
+		}
+		if err := clearTunnelAssignment(ctx, c, key); err != nil {
+			return nil, err
+		}
+	}
+	return moves, nil
+}
+
+// renamedTo returns the object that replaced from, when Git defines its source and key under exactly one other object
+// that apply leaves as that entry. An object that another entry, applied later, takes over is not the replacement.
+func renamedTo(from kclient.ObjectKey, ref sourceEntryKey, desiredNames map[sourceEntryKey]map[string]struct{}, appliedLast map[kclient.ObjectKey]sourceEntryKey) (kclient.ObjectKey, bool) {
+	if len(desiredNames[ref]) != 1 {
+		return kclient.ObjectKey{}, false
+	}
+	for name := range desiredNames[ref] {
+		to := kclient.ObjectKey{Namespace: from.Namespace, Name: name}
+		return to, appliedLast[to] == ref
+	}
+	return kclient.ObjectKey{}, false
+}
+
+func (u uncachedReads) Get(ctx context.Context, key kclient.ObjectKey, obj kclient.Object, opts ...kclient.GetOption) error {
+	return u.Client.Get(ctx, key, untriggered.UncachedGet(obj), opts...)
+}
+
+// moveTunnelAssignments saves each renamed entry's assignment on its replacement and then clears it from the old object,
+// which sync keeps until the move is done. It reports whether any old object was cleared.
+//
+// Each move runs under the tunnel policy lock, like the assignment API, so a tunnel change cannot pass its checks between
+// the two writes, and an assignment delete cannot list the entries between the copy and the clear. An assignment whose
+// tunnel no longer allows its URL is not moved: it could not route, and moving it would make it block that tunnel again.
+//
+// The move reads current storage, so it does not undo an administrator's change made after it was planned: it is
+// dropped if the old object no longer holds the same assignment. The old object is cleared only if it is unchanged since
+// that read; if it was cleared or removed some other way in between, such as by detaching it, the retry takes the moved
+// copy back off the replacement. A replacement that apply did not create is left for a later sync, with the old object
+// keeping the assignment. A replacement that already has a current assignment of its own keeps it.
+func (h *Handler) moveTunnelAssignments(ctx context.Context, c kclient.Client, catalog *v1.MCPCatalog, moves []tunnelAssignmentMove) (bool, error) {
+	withLock := func(_ context.Context, fn func() error) error { return fn() }
+	if h.gatewayClient != nil {
+		withLock = h.gatewayClient.WithTunnelPolicyLock
+	}
+	storage := uncachedReads{c}
+
+	var cleared bool
+	for _, move := range moves {
+		var copied bool
+		if err := withLock(ctx, func() error {
+			return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				var from, to v1.MCPServerCatalogEntry
+				if err := storage.Get(ctx, move.from, &from); err != nil && !apierrors.IsNotFound(err) {
+					return err
+				} else if err != nil || from.Spec.TunnelAssignment == nil || *from.Spec.TunnelAssignment != move.assignment ||
+					from.Annotations[v1.CatalogEntryTunnelSourceRevisionAnnotation] != move.revision {
+					if copied {
+						return uncopyTunnelAssignment(ctx, storage, move)
+					}
+					return nil
+				}
+				if err := storage.Get(ctx, move.to, &to); err != nil {
+					return kclient.IgnoreNotFound(err)
+				}
+
+				if catalog.CurrentTunnelAssignment(&to) == nil {
+					if err := tunnel.ValidateReference(ctx, storage, move.assignment.TunnelName, move.assignment.ExpectedURL); err == nil {
+						to.Spec.TunnelAssignment = &move.assignment
+						if to.Annotations == nil {
+							to.Annotations = make(map[string]string, 1)
+						}
+						to.Annotations[v1.CatalogEntryTunnelSourceRevisionAnnotation] = move.revision
+						if err := c.Update(ctx, &to); err != nil {
+							return err
+						}
+						copied = true
+					} else if !tunnel.IsInvalidReference(err) {
+						return err
+					}
+				}
+
+				from.Spec.TunnelAssignment = nil
+				delete(from.Annotations, v1.CatalogEntryTunnelSourceRevisionAnnotation)
+				if err := c.Update(ctx, &from); err != nil {
+					return err
+				}
+				cleared = true
+				return nil
+			})
+		}); err != nil {
+			return cleared, err
+		}
+	}
+	return cleared, nil
+}
+
+// uncopyTunnelAssignment takes a moved assignment back off the replacement after the old object was cleared by someone
+// else before the move finished. An assignment that has since been saved on the replacement is left in place.
+func uncopyTunnelAssignment(ctx context.Context, storage kclient.Client, move tunnelAssignmentMove) error {
+	var to v1.MCPServerCatalogEntry
+	if err := storage.Get(ctx, move.to, &to); err != nil {
+		return kclient.IgnoreNotFound(err)
+	}
+	if to.Spec.TunnelAssignment == nil || *to.Spec.TunnelAssignment != move.assignment {
+		return nil
+	}
+	to.Spec.TunnelAssignment = nil
+	delete(to.Annotations, v1.CatalogEntryTunnelSourceRevisionAnnotation)
+	return storage.Update(ctx, &to)
+}
+
+// clearTunnelAssignment removes the saved tunnel assignment from the entry, with the revision it was saved under.
+func clearTunnelAssignment(ctx context.Context, c kclient.Client, key kclient.ObjectKey) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var entry v1.MCPServerCatalogEntry
+		if err := c.Get(ctx, key, &entry); err != nil {
+			return kclient.IgnoreNotFound(err)
+		}
+
+		entry.Spec.TunnelAssignment = nil
+		delete(entry.Annotations, v1.CatalogEntryTunnelSourceRevisionAnnotation)
+
+		return c.Update(ctx, &entry)
+	})
+}
+
+// removedCatalogEntries returns the catalog's source-managed entries that are not desired.
+func removedCatalogEntries(ctx context.Context, c kclient.Client, catalog *v1.MCPCatalog, desired []kclient.Object) ([]v1.MCPServerCatalogEntry, error) {
 	desiredNames := make(map[string]struct{}, len(desired))
 	for _, obj := range desired {
 		if entry, ok := obj.(*v1.MCPServerCatalogEntry); ok {
 			desiredNames[entry.Name] = struct{}{}
 		}
 	}
+	var entries v1.MCPServerCatalogEntryList
+	if err := c.List(ctx, &entries, kclient.InNamespace(catalog.Namespace), kclient.MatchingFields{"spec.mcpCatalogName": catalog.Name}); err != nil {
+		return nil, fmt.Errorf("failed to list catalog entries: %w", err)
+	}
+	var removed []v1.MCPServerCatalogEntry
+	for _, entry := range entries.Items {
+		if _, ok := desiredNames[entry.Name]; !ok && entry.Spec.SourceURL != "" {
+			removed = append(removed, entry)
+		}
+	}
+	return removed, nil
+}
+
+// reconcileRemovedEntries deletes entries no longer in the desired set, detaching those still used
+// by servers or by retained vMCPs, which keep serving their saved snapshots.
+func reconcileRemovedEntries(ctx context.Context, c kclient.Client, catalog *v1.MCPCatalog, desired []kclient.Object, retained map[string]struct{}) error {
+	removed, err := removedCatalogEntries(ctx, c, catalog, desired)
+	if err != nil {
+		return err
+	}
 	configuredSources := make(map[string]struct{}, len(catalog.Spec.SourceURLs))
 	for _, sourceURL := range catalog.Spec.SourceURLs {
 		configuredSources[mcp.SourceIDForURL(sourceURL)] = struct{}{}
 	}
 
-	var entries v1.MCPServerCatalogEntryList
-	if err := c.List(ctx, &entries, kclient.InNamespace(catalog.Namespace), kclient.MatchingFields{"spec.mcpCatalogName": catalog.Name}); err != nil {
-		return fmt.Errorf("failed to list catalog entries: %w", err)
-	}
-
 	missingNames := make(map[string]struct{})
-	for i := range entries.Items {
-		entry := &entries.Items[i]
-		if _, ok := desiredNames[entry.Name]; ok {
-			continue
-		}
-		if entry.Spec.SourceURL == "" {
-			continue
-		}
-
+	for i := range removed {
+		entry := &removed[i]
 		if _, configured := configuredSources[mcp.SourceIDForURL(entry.Spec.SourceURL)]; !configured {
 			if err := c.Delete(ctx, entry); err != nil && !apierrors.IsNotFound(err) {
 				return fmt.Errorf("failed to delete catalog entry %q from removed source: %w", entry.Name, err)
@@ -458,6 +741,29 @@ func reconcileRemovedEntries(ctx context.Context, c kclient.Client, catalog *v1.
 		}
 	}
 
+	// Component servers name their entry only once created (shared ones with the vMCP, per-user
+	// ones on first connection), so the server check above misses components without one.
+	// Pruning only runs without sync errors, so retained vMCPs here are the version-skipped ones;
+	// detaching their entries keeps them serving their snapshots instead of reporting them missing.
+	if len(retained) > 0 {
+		var vmcps v1.VMCPList
+		if err := c.List(ctx, &vmcps, kclient.InNamespace(catalog.Namespace)); err != nil {
+			return fmt.Errorf("failed to list vMCPs for removed catalog entries: %w", err)
+		}
+		for _, vmcp := range vmcps.Items {
+			if _, ok := retained[vmcp.Name]; !ok {
+				continue
+			}
+			for _, component := range vmcp.Spec.Manifest.Components {
+				entryName := component.MCPServerCatalogEntryID
+				if _, missing := missingNames[entryName]; missing {
+					referencedNames = append(referencedNames, entryName)
+					delete(missingNames, entryName)
+				}
+			}
+		}
+	}
+
 	for entryName := range missingNames {
 		entry := &v1.MCPServerCatalogEntry{Name: entryName, Namespace: catalog.Namespace}
 		if err := c.Delete(ctx, entry); err != nil && !apierrors.IsNotFound(err) {
@@ -470,7 +776,7 @@ func reconcileRemovedEntries(ctx context.Context, c kclient.Client, catalog *v1.
 		if err := detachCatalogEntry(ctx, c, catalog, entryName); err != nil {
 			return fmt.Errorf("failed to detach catalog entry %q: %w", entryName, err)
 		}
-		slog.Info("Detached removed MCP catalog entry with active servers", "catalog", catalog.Name, "entry", entryName)
+		slog.Info("Detached removed MCP catalog entry still in use", "catalog", catalog.Name, "entry", entryName)
 	}
 
 	return nil
@@ -488,6 +794,9 @@ func detachCatalogEntry(ctx context.Context, c kclient.Client, catalog *v1.MCPCa
 
 		entry.Spec.Editable = false
 		entry.Spec.Detached = true
+		// Existing deployments retain their snapshots, while a future import needs fresh approval.
+		entry.Spec.TunnelAssignment = nil
+		delete(entry.Annotations, v1.CatalogEntryTunnelSourceRevisionAnnotation)
 		for key := range entry.Annotations {
 			if strings.HasPrefix(key, apply.LabelPrefix) {
 				delete(entry.Annotations, key)
@@ -527,7 +836,7 @@ func parseSourceRef(sourceID, catalogEntryID string) (refSourceID, entryKey stri
 func (h *Handler) SyncSystem(req router.Request, resp router.Response) error {
 	systemCatalog := req.Object.(*v1.SystemMCPCatalog)
 
-	requested := systemCatalog.Annotations[v1.SystemMCPCatalogSyncAnnotation] == "true"
+	requested := systemCatalog.Annotations[v1.SystemMCPCatalogSyncAnnotation] != ""
 	startupKey := "systemmcpcatalog/" + systemCatalog.Namespace + "/" + systemCatalog.Name
 	_, syncedSinceStart := h.startupSynced.Load(startupKey)
 	forceSync := requested || !syncedSinceStart
@@ -648,6 +957,9 @@ func (h *Handler) readSystemMCPCatalog(ctx context.Context, catalogName, sourceU
 		}
 
 		catalogvalidation.NormalizeSystemManifest(&entry)
+		if entry.ContainerizedConfig != nil {
+			entry.ContainerizedConfig.Image = imageregistry.Rewrite(entry.ContainerizedConfig.Image, h.imageRegistry)
+		}
 		if err := mcp.ValidateSystemMCPServerCatalogEntryManifest(ctx, entry, h.remoteURLValidationConfig); err != nil {
 			errs = append(errs, fmt.Errorf("failed to validate system catalog entry %s: %w", entry.Name, err))
 			continue
@@ -671,6 +983,13 @@ func (h *Handler) readSystemMCPCatalog(ctx context.Context, catalogName, sourceU
 // readMCPCatalog returns the catalog entries and vMCPs read from a source, and the source references
 // of entries skipped because the running Obot version is outside their supported range.
 func (h *Handler) readMCPCatalog(ctx context.Context, catalogName, sourceURL, token string, options ...mcp.ValidationOptions) ([]kclient.Object, map[string]struct{}, error) {
+	objs, versionSkippedRefs, _, err := h.readMCPCatalogEntries(ctx, catalogName, sourceURL, token, options...)
+	return objs, versionSkippedRefs, err
+}
+
+// readMCPCatalogEntries is readMCPCatalog that also returns the keys the source defines more than once. It keeps the
+// first entry for such a key and rejects the others, so which entry the key means is not something Git decided.
+func (h *Handler) readMCPCatalogEntries(ctx context.Context, catalogName, sourceURL, token string, options ...mcp.ValidationOptions) ([]kclient.Object, map[string]struct{}, map[sourceEntryKey]struct{}, error) {
 	validationOptions := h.remoteURLValidationConfig
 	if len(options) > 0 {
 		validationOptions = options[0]
@@ -680,6 +999,7 @@ func (h *Handler) readMCPCatalog(ctx context.Context, catalogName, sourceURL, to
 	objs := make([]kclient.Object, 0, len(items))
 	errs := []error{err}
 	uniqueEntryKeys := make(map[string]struct{})
+	duplicateKeys := make(map[sourceEntryKey]struct{})
 	uniqueVMCPKeys := make(map[string]struct{})
 	versionSkippedRefs := make(map[string]struct{})
 	for _, item := range items {
@@ -769,6 +1089,7 @@ func (h *Handler) readMCPCatalog(ctx context.Context, catalogName, sourceURL, to
 
 		if entry.EntryKey != "" {
 			if _, ok := uniqueEntryKeys[entry.EntryKey]; ok {
+				duplicateKeys[sourceEntryKey{sourceURL, entry.EntryKey}] = struct{}{}
 				errs = append(errs, fmt.Errorf("duplicate source entry key %q also used by catalog entry %q", entry.EntryKey, catalogEntryName))
 				continue
 			}
@@ -827,7 +1148,7 @@ func (h *Handler) readMCPCatalog(ctx context.Context, catalogName, sourceURL, to
 		objs = append(objs, &catalogEntry)
 	}
 
-	return objs, versionSkippedRefs, errors.Join(errs...)
+	return objs, versionSkippedRefs, duplicateKeys, errors.Join(errs...)
 }
 
 // inObotVersionRange reports whether a catalog item applies to the running Obot version. Only the
@@ -960,7 +1281,12 @@ func (h *Handler) SetUpDefaultMCPCatalog(ctx context.Context, c kclient.Client) 
 				return false
 			}
 		}); i >= 0 {
-			existing.Spec.SourceURLs[i] = h.defaultCatalogPath
+			// Without a default path, as in air-gap mode, drop the old source rather than leave an empty one.
+			if h.defaultCatalogPath == "" {
+				existing.Spec.SourceURLs = slices.Delete(existing.Spec.SourceURLs, i, i+1)
+			} else {
+				existing.Spec.SourceURLs[i] = h.defaultCatalogPath
+			}
 			// Resync now so entries do not keep reporting the old source until the hourly sync.
 			if existing.Annotations == nil {
 				existing.Annotations = make(map[string]string, 1)
@@ -1003,7 +1329,11 @@ func (h *Handler) SetUpDefaultSystemMCPCatalog(ctx context.Context, c kclient.Cl
 		if i := slices.IndexFunc(existing.Spec.SourceURLs, func(url string) bool {
 			return url == "https://github.com/obot-platform/system-mcp-catalog"
 		}); i >= 0 {
-			existing.Spec.SourceURLs[i] = h.defaultSystemCatalogPath
+			if h.defaultSystemCatalogPath == "" {
+				existing.Spec.SourceURLs = slices.Delete(existing.Spec.SourceURLs, i, i+1)
+			} else {
+				existing.Spec.SourceURLs[i] = h.defaultSystemCatalogPath
+			}
 			// Resync now so entries do not keep reporting the old source until the hourly sync.
 			if existing.Annotations == nil {
 				existing.Annotations = make(map[string]string, 1)
@@ -1076,6 +1406,9 @@ func (h *Handler) DeleteUnauthorizedMCPServersForCatalog(req router.Request, _ r
 				// We don't need to check multi-user servers nor servers associated to vMCPs.
 				continue
 			}
+			if skipAgentOwner("MCPServer", server.Name, server.Spec.UserID) {
+				continue
+			}
 
 			user := usersCache[server.Spec.UserID]
 			if user == nil {
@@ -1122,39 +1455,15 @@ func storedRulesGrantCatalogEntry(req router.Request, user kuser.Info, entryName
 	}); err != nil {
 		return false, err
 	}
-	// Subjects match as they do in accesscontrolrule.Helper: groups against the auth
-	// provider's groups, Obot groups against Obot's.
-	groups, obotGroups := subjectgroups.Sets(user)
-	for _, rule := range rules.Items {
-		if !rule.DeletionTimestamp.IsZero() || rule.Spec.MCPCatalogID != catalogID {
-			continue
-		}
-		coversEntry := slices.ContainsFunc(rule.Spec.Manifest.Resources, func(r types.Resource) bool {
-			return r.Type == types.ResourceTypeSelector && r.ID == "*" ||
-				r.Type == types.ResourceTypeMCPServerCatalogEntry && r.ID == entryName
-		})
-		if !coversEntry {
-			continue
-		}
-		if slices.ContainsFunc(rule.Spec.Manifest.Subjects, func(s types.Subject) bool {
-			switch s.Type {
-			case types.SubjectTypeUser:
-				return s.ID == user.GetUID()
-			case types.SubjectTypeGroup:
-				_, ok := groups[s.ID]
-				return ok
-			case types.SubjectTypeObotGroup:
-				_, ok := obotGroups[s.ID]
-				return ok
-			case types.SubjectTypeSelector:
-				return s.ID == "*"
-			}
-			return false
-		}) {
-			return true, nil
-		}
-	}
-	return false, nil
+	covering := slices.DeleteFunc(rules.Items, func(rule v1.AccessControlRule) bool {
+		return !rule.DeletionTimestamp.IsZero() || rule.Spec.MCPCatalogID != catalogID ||
+			!slices.ContainsFunc(rule.Spec.Manifest.Resources, func(r types.Resource) bool {
+				return r.Type == types.ResourceTypeSelector && r.ID == "*" ||
+					r.Type == types.ResourceTypeMCPServerCatalogEntry && r.ID == entryName
+			})
+	})
+	// Subjects match as they do in accesscontrolrule.Helper, which agents never match.
+	return accesscontrolrule.UserMatchesRules(user, covering), nil
 }
 
 // DeleteUnauthorizedMCPServersForWorkspace is a handler that deletes MCP servers that are no longer authorized to exist
@@ -1192,6 +1501,9 @@ func (h *Handler) DeleteUnauthorizedMCPServersForWorkspace(req router.Request, _
 		for _, server := range mcpServers.Items {
 			if !server.DeletionTimestamp.IsZero() || server.Spec.VMCPComponentID != "" {
 				// We don't need to check access for servers that are being deleted or have a VMCP component ID.
+				continue
+			}
+			if skipAgentOwner("MCPServer", server.Name, server.Spec.UserID) {
 				continue
 			}
 
@@ -1273,6 +1585,9 @@ func (h *Handler) DeleteUnauthorizedMCPServerInstancesForCatalog(req router.Requ
 				// associated to a vMCP.
 				continue
 			}
+			if skipAgentOwner("MCPServerInstance", instance.Name, instance.Spec.UserID) {
+				continue
+			}
 
 			user := userCache[instance.Spec.UserID]
 			if user == nil {
@@ -1340,6 +1655,9 @@ func (h *Handler) DeleteUnauthorizedMCPServerInstancesForWorkspace(req router.Re
 				// nor instances associated to a vMCP.
 				continue
 			}
+			if skipAgentOwner("MCPServerInstance", instance.Name, instance.Spec.UserID) {
+				continue
+			}
 
 			user := userCache[instance.Spec.UserID]
 			if user == nil {
@@ -1368,6 +1686,17 @@ func (h *Handler) DeleteUnauthorizedMCPServerInstancesForWorkspace(req router.Re
 	return nil
 }
 
+// skipAgentOwner reports whether an MCP server or connection is owned by an agent, and logs that it was skipped.
+// Agents own only vMCP component servers and connections, which are skipped before this, so an agent owner here breaks
+// that invariant; looking it up as a user would fail on every retry and leave the rest of the loop unchecked.
+func skipAgentOwner(kind, name, owner string) bool {
+	if _, ok := principal.ParseAgent(owner); !ok {
+		return false
+	}
+	slog.Warn("Skipping access check of agent-owned MCP resource outside a vMCP", "kind", kind, "name", name, "owner", owner)
+	return true
+}
+
 // getUserInfoForAccessControl gets user info needed for access control checks
 func (h *Handler) getUserInfoForAccessControl(ctx context.Context, userID string) (*userInfo, error) {
 	gatewayUser, err := h.gatewayClient.UserByID(ctx, userID)
@@ -1385,16 +1714,21 @@ func (h *Handler) getUserInfoForAccessControl(ctx context.Context, userID string
 		return nil, fmt.Errorf("failed to resolve effective user role: %w", err)
 	}
 
+	extra := map[string][]string{
+		// Omit the auth provider namespace and name since groupIDs may include groups from multiple auth providers.
+		"auth_provider_groups": groupIDs,
+		"obot_groups":          effectiveRole.Groups(),
+	}
+	// Record the kind, as the authenticators of users do, so that this principal is read as the user it is
+	// (principal.FromUserInfo) wherever it is evaluated, rather than as no one.
+	principal.RecordKind(extra, types.PrincipalKindUser)
+
 	return &userInfo{
 		Info: &kuser.DefaultInfo{
 			Name:   gatewayUser.Username,
 			UID:    fmt.Sprintf("%d", gatewayUser.ID),
 			Groups: effectiveRole.Groups(),
-			Extra: map[string][]string{
-				// Omit the auth provider namespace and name since groupIDs may include groups from multiple auth providers.
-				"auth_provider_groups": groupIDs,
-				"obot_groups":          effectiveRole.Groups(),
-			},
+			Extra:  extra,
 		},
 		role: effectiveRole,
 	}, nil

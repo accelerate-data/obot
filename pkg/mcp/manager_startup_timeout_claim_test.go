@@ -65,7 +65,7 @@ func TestEnsureDeployment_DoesNotImposeItsOwnStartupTimeout(t *testing.T) {
 		StartupTimeout: 5 * time.Millisecond,
 	}
 
-	if _, err := sm.ensureDeployment(t.Context(), server); err != nil {
+	if _, err := sm.ensureDeployment(t.Context(), server, true); err != nil {
 		t.Fatalf("ensureDeployment() error = %v", err)
 	}
 	if backend.capturedCtx == nil {

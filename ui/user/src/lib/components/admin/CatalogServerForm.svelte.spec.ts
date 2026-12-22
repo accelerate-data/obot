@@ -1,6 +1,8 @@
 import { CATALOG_SERVER_FIELD_IDS } from '$lib/constants';
-import type { MCPCatalogEntry } from '$lib/services';
+import { Group, type MCPCatalogEntry } from '$lib/services';
+import { profile } from '$lib/stores';
 import { createMCPCatalogServer } from '../../../tests/helpers/mcp';
+import { createMockProfile } from '../../../tests/helpers/pageData';
 import { createMCPCatalogEntryResponse } from '../../../tests/mocks/data';
 import { worker } from '../../../tests/mocks/worker';
 import CatalogServerForm from './CatalogServerForm.svelte';
@@ -86,7 +88,7 @@ describe('CatalogServerForm.svelte', () => {
 		await expect
 			.element(page.getByCSS(`#${CATALOG_SERVER_FIELD_IDS.name}`))
 			.toHaveAttribute('aria-invalid', 'true');
-		await expect.element(page.getByText('Name is required', { exact: true })).toBeVisible();
+		await expect.element(page.getByText('Name is required.', { exact: true })).toBeVisible();
 	});
 
 	it('shows a required validation indicator when Short Description is empty', async () => {
@@ -99,8 +101,37 @@ describe('CatalogServerForm.svelte', () => {
 			.element(page.getByCSS(`#${CATALOG_SERVER_FIELD_IDS.shortDescription}`))
 			.toHaveAttribute('aria-invalid', 'true');
 		await expect
-			.element(page.getByText('Short description is required', { exact: true }))
+			.element(page.getByText('Short Description is required.', { exact: true }))
 			.toBeVisible();
+	});
+
+	it('flags an empty NPX Package with aria-invalid and an inline message that clears once fixed', async () => {
+		await renderHostedForm();
+		await fillRequiredServerFields({ packageName: '' });
+
+		await submitForm();
+
+		const packageInput = page.getByCSS('#npx-package');
+		await expect.element(packageInput).toHaveAttribute('aria-invalid', 'true');
+		await expect.element(packageInput).toHaveAttribute('aria-describedby', 'npx-package-error');
+		await expect.element(page.getByText('Package is required.', { exact: true })).toBeVisible();
+
+		await packageInput.fill('@modelcontextprotocol/server-everything');
+
+		await expect.element(packageInput).not.toHaveAttribute('aria-invalid');
+		await expect
+			.element(page.getByText('Package is required.', { exact: true }))
+			.not.toBeInTheDocument();
+	});
+
+	it('flags an empty remote URL with aria-invalid and an inline message', async () => {
+		await renderRemoteForm();
+		await fillRequiredServerFields({ packageName: '' });
+
+		await submitForm();
+
+		await expect.element(page.getByCSS('#basic-url')).toHaveAttribute('aria-invalid', 'true');
+		await expect.element(page.getByText('URL is required.', { exact: true })).toBeVisible();
 	});
 
 	describe('hosted catalog entry', () => {
@@ -240,6 +271,55 @@ describe('CatalogServerForm.svelte', () => {
 				static: true
 			});
 		});
+
+		it.each([
+			{ name: 'an admin', groups: [Group.ADMIN_READONLY, Group.ADMIN], reveals: true },
+			{ name: 'a read-only admin', groups: [Group.ADMIN_READONLY], reveals: false }
+		])(
+			'reveals stored values for a read-only form opened by $name: $reveals',
+			async ({ groups, reveals }) => {
+				profile.initialize(createMockProfile(groups));
+				const entry: MCPCatalogEntry = structuredClone(createMCPCatalogEntryResponse);
+				// An entry of its own, so that a reveal still in flight from another test is not counted.
+				entry.id = `${entry.id}-${reveals ? 'admin' : 'readonly'}`;
+				// Only entries with stored static values are revealed.
+				entry.manifest.config = [
+					{
+						key: 'API_TOKEN',
+						name: '',
+						description: '',
+						required: true,
+						sensitive: false,
+						value: '',
+						static: true,
+						usage: 'env'
+					}
+				];
+				let revealed = 0;
+				worker.use(
+					http.post(`/api/mcp-catalogs/${catalogID}/entries/${entry.id}/reveal`, () => {
+						revealed++;
+						return HttpResponse.json({});
+					})
+				);
+
+				await render(CatalogServerForm, {
+					id: catalogID,
+					entity: 'catalog',
+					entry,
+					readonly: true
+				});
+
+				if (reveals) {
+					await expect.poll(() => revealed).toBeGreaterThan(0);
+				} else {
+					// The reveal starts as the form mounts, so give it time to have been sent.
+					await new Promise((resolve) => setTimeout(resolve, 500));
+					expect(revealed).toBe(0);
+				}
+				profile.initialize(createMockProfile());
+			}
+		);
 
 		it('edits and submits every configuration usage without legacy fields', async () => {
 			const entry: MCPCatalogEntry = structuredClone(createMCPCatalogEntryResponse);

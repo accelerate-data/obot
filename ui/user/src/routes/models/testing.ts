@@ -22,12 +22,18 @@ export async function renderModelsTab(view: string, groups: string[] = [Group.AD
 	const data = await preparePageData<PageData>({
 		profile: createMockProfile(groups),
 		models: [],
-		hasAdminAccess: groups.includes(Group.ADMIN) || groups.includes(Group.AUDITOR)
+		hasAdminAccess:
+			groups.includes(Group.ADMIN_READONLY) ||
+			groups.includes(Group.ADMIN) ||
+			groups.includes(Group.AUDITOR)
 	});
 	return render(ModelsPage, { data });
 }
 
+const initialPathname = (appPage.url as URL).pathname;
+
 export function resetModelsTab() {
+	(appPage.url as URL).pathname = initialPathname;
 	for (const key of Array.from((appPage.url as URL).searchParams.keys())) {
 		(appPage.url as URL).searchParams.delete(key);
 	}

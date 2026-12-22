@@ -53,6 +53,7 @@
 		openEditInstanceConfiguration?: (vmcp: VMCP, instance: VMCPInstance) => void;
 		connectEl?: HTMLElement;
 		readonly?: boolean;
+		onViewDetails?: () => void;
 	}
 
 	let {
@@ -72,7 +73,8 @@
 		openUpdateConfirm,
 		openEditInstanceConfiguration,
 		connectEl = $bindable(),
-		readonly
+		readonly,
+		onViewDetails
 	}: Props = $props();
 
 	let tools = $derived(getToolCounts(components));
@@ -297,6 +299,7 @@
 				{openUpdateConfirm}
 				{openEditInstanceConfiguration}
 				onEditDetails={!readonly ? onEdit : undefined}
+				{onViewDetails}
 				class={twMerge(
 					'bg-base-100 dark:bg-base-300 dark:border-base-400 text-base-content relative gap-2 rounded-lg border border-transparent p-2 text-left shadow-sm transition-all duration-200',
 					!readonly && 'cursor-pointer'
@@ -415,9 +418,17 @@
 			<McpServerIcon icon={component.icon} />
 			<div class="min-w-0 grow">
 				<p class="truncate text-sm font-semibold">{component.name}</p>
-				<p class="text-muted-content line-clamp-2 text-xs">
-					{component.description || m.vmcps_no_description()}
-				</p>
+				{#if component.tunnelAssignmentError}
+					<!-- Shown in place of the description so the block keeps its fixed height. The component keeps serving
+					its current snapshot, so nothing else on it shows why it is not updated. -->
+					<p class="text-warning line-clamp-2 text-xs" title={component.tunnelAssignmentError}>
+						{m.vmcps_component_tunnel_blocked({ error: component.tunnelAssignmentError })}
+					</p>
+				{:else}
+					<p class="text-muted-content line-clamp-2 text-xs">
+						{component.description || m.vmcps_no_description()}
+					</p>
+				{/if}
 			</div>
 		</div>
 	</div>

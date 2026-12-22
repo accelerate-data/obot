@@ -1,5 +1,5 @@
 import { Group, type VMCPInstance, type VMCPManifest } from '$lib/services';
-import { errors, mcpServersAndEntries, vmcpInstances } from '$lib/stores';
+import { notifications, mcpServersAndEntries, vmcpInstances } from '$lib/stores';
 import { createMCPCatalogEntry, createVMCP, createVMCPComponent } from '../../../tests/helpers/mcp';
 import { createMockProfile, preparePageData } from '../../../tests/helpers/pageData';
 import { getProfileResponse, getVersionResponse } from '../../../tests/mocks/data';
@@ -64,6 +64,7 @@ async function renderCard(options: {
 	provideSelectInstance?: boolean;
 	provideDiff?: boolean;
 	provideUpdateConfirm?: boolean;
+	fetchVMcpOnAction?: boolean;
 	owner?: string;
 	kubernetes?: boolean;
 }) {
@@ -97,6 +98,7 @@ async function renderCard(options: {
 		provideSelectInstance: options.provideSelectInstance,
 		provideDiff: options.provideDiff,
 		provideUpdateConfirm: options.provideUpdateConfirm,
+		fetchVMcpOnAction: options.fetchVMcpOnAction,
 		owner: options.owner
 	});
 }
@@ -322,7 +324,7 @@ describe('VMcpCard.svelte', () => {
 		worker.use(
 			http.post('/api/vmcps/vmcp-1/trigger-update', () => new HttpResponse(reason, { status: 402 }))
 		);
-		errors.items = [];
+		notifications.items = [];
 
 		await renderCard({
 			groups: [Group.USER],
@@ -334,7 +336,7 @@ describe('VMcpCard.svelte', () => {
 		await page.getByRole('button', { name: 'Update vMCP', exact: true }).click();
 		await page.getByRole('button', { name: "Yes, I'm sure", exact: true }).click();
 		await vi.waitFor(() => {
-			expect(errors.items.map((err) => err.message)).toEqual([reason]);
+			expect(notifications.items.map((err) => err.message)).toEqual([reason]);
 		});
 	});
 
@@ -481,6 +483,185 @@ describe('VMcpCard.svelte', () => {
 			.not.toBeInTheDocument();
 	});
 
+	it('explains that a catalog-synced vMCP cannot be updated from the UI', async () => {
+		const triggered = vi.fn();
+		const vmcp = {
+			...createNeedsUpdateVmcp(),
+			sourceURL: 'https://github.com/example/catalog',
+			status: {
+				components: [{ name: 'GitHub', needsUpdate: true }]
+			}
+		};
+		worker.use(
+			http.post('/api/vmcps/vmcp-1/trigger-update', () => {
+				triggered();
+				return HttpResponse.json({});
+			}),
+			http.get('/api/vmcps/vmcp-1', () => HttpResponse.json(vmcp))
+		);
+		await renderCard({
+			groups: [Group.ADMIN],
+			userID: undefined,
+			vmcp,
+			provideDiff: true,
+			provideUpdateConfirm: true
+		});
+
+		await page.getByRole('button', { name: 'Update Available' }).click();
+
+		await expect.element(page.getByText('Managed by Catalog Sync')).toBeVisible();
+		await expect.element(page.getByText(/permanent and cannot be undone/)).not.toBeInTheDocument();
+		await expect.element(page.getByText(/managed by its catalog source/)).toBeVisible();
+		await expect.element(page.getByText(/check the catalog source's sync errors/)).toBeVisible();
+		await expect.element(page.getByRole('listitem')).not.toBeInTheDocument();
+		await expect
+			.element(page.getByRole('button', { name: "Yes, I'm sure", exact: true }))
+			.not.toBeInTheDocument();
+		await page.getByRole('button', { name: 'Close', exact: true }).click();
+		await expect.element(page.getByText('Managed by Catalog Sync')).not.toBeVisible();
+		expect(triggered).not.toHaveBeenCalled();
+	});
+
+	it('releases older connection snapshots of a catalog-synced vMCP', async () => {
+		const triggered = vi.fn();
+		const vmcp = {
+			...createNeedsUpdateVmcp(),
+			sourceURL: 'https://github.com/example/catalog',
+			status: {
+				components: [
+					{
+						name: 'GitHub',
+						needsUpdate: true,
+						connectionSnapshot: { manifest: { name: 'GitHub', runtime: 'npx' as const } }
+					}
+				]
+			}
+		};
+		worker.use(
+			http.post('/api/vmcps/vmcp-1/trigger-update', () => {
+				triggered();
+				return HttpResponse.json({});
+			}),
+			http.get('/api/vmcps/vmcp-1', () => HttpResponse.json(vmcp))
+		);
+		await renderCard({
+			groups: [Group.ADMIN],
+			userID: undefined,
+			vmcp,
+			provideDiff: true,
+			provideUpdateConfirm: true
+		});
+
+		await page.getByRole('button', { name: 'Update Available' }).click();
+
+		await expect.element(page.getByText('Managed by Catalog Sync')).not.toBeInTheDocument();
+		await page.getByRole('button', { name: "Yes, I'm sure", exact: true }).click();
+		await vi.waitFor(() => expect(triggered).toHaveBeenCalledOnce());
+	});
+
+	it('explains catalog ownership when a catalog entry of a catalog-synced vMCP is missing', async () => {
+		const vmcp = {
+			...createNeedsUpdateVmcp(),
+			sourceURL: 'https://github.com/example/catalog',
+			status: {
+				components: [
+					{
+						name: 'GitHub',
+						needsUpdate: true,
+						connectionSnapshot: { manifest: { name: 'GitHub', runtime: 'npx' as const } }
+					},
+					{ name: 'Jira', sourceMissing: true }
+				]
+			}
+		};
+		worker.use(http.get('/api/vmcps/vmcp-1', () => HttpResponse.json(vmcp)));
+		await renderCard({
+			groups: [Group.ADMIN],
+			userID: undefined,
+			vmcp,
+			provideDiff: true,
+			provideUpdateConfirm: true
+		});
+
+		// The missing entry takes precedence over the other component's update.
+		await expect.element(page.getByText('Update Available')).not.toBeInTheDocument();
+		await page.getByRole('button', { name: 'Catalog Entry Missing' }).click();
+
+		await expect.element(page.getByText('Managed by Catalog Sync')).toBeVisible();
+		await expect
+			.element(page.getByRole('button', { name: "Yes, I'm sure", exact: true }))
+			.not.toBeInTheDocument();
+	});
+
+	it('explains a missing catalog entry of a catalog-synced vMCP', async () => {
+		const vmcp = {
+			...createNeedsUpdateVmcp(),
+			sourceURL: 'https://github.com/example/catalog',
+			status: {
+				components: [
+					{
+						name: 'GitHub',
+						sourceMissing: true
+					}
+				]
+			}
+		};
+		worker.use(http.get('/api/vmcps/vmcp-1', () => HttpResponse.json(vmcp)));
+		await renderCard({
+			groups: [Group.ADMIN],
+			userID: undefined,
+			vmcp,
+			provideDiff: true,
+			provideUpdateConfirm: true
+		});
+
+		await expect.element(page.getByText('Update Available')).not.toBeInTheDocument();
+		await page.getByRole('button', { name: 'Catalog Entry Missing' }).click();
+
+		await expect.element(page.getByText('Managed by Catalog Sync')).toBeVisible();
+		await expect.element(page.getByText(/check the catalog source's sync errors/)).toBeVisible();
+	});
+
+	it('updates when the missing catalog entry was restored before the dialog opened', async () => {
+		const triggered = vi.fn();
+		const listed = {
+			...createNeedsUpdateVmcp(),
+			sourceURL: 'https://github.com/example/catalog',
+			status: { components: [{ name: 'GitHub', sourceMissing: true }] }
+		};
+		const restored = {
+			...listed,
+			status: {
+				components: [
+					{
+						name: 'GitHub',
+						needsUpdate: true,
+						connectionSnapshot: { manifest: { name: 'GitHub', runtime: 'npx' as const } }
+					}
+				]
+			}
+		};
+		worker.use(
+			http.post('/api/vmcps/vmcp-1/trigger-update', () => {
+				triggered();
+				return HttpResponse.json({});
+			}),
+			http.get('/api/vmcps/vmcp-1', () => HttpResponse.json(restored))
+		);
+		await renderCard({
+			groups: [Group.ADMIN],
+			userID: undefined,
+			vmcp: listed,
+			provideDiff: true,
+			provideUpdateConfirm: true,
+			fetchVMcpOnAction: true
+		});
+
+		await page.getByRole('button', { name: 'Catalog Entry Missing' }).click();
+		await page.getByRole('button', { name: "Yes, I'm sure", exact: true }).click();
+		await vi.waitFor(() => expect(triggered).toHaveBeenCalledOnce());
+	});
+
 	it('marks a catalog-synced vMCP', async () => {
 		await renderCard({
 			groups: [Group.ADMIN],
@@ -499,6 +680,45 @@ describe('VMcpCard.svelte', () => {
 		await expect
 			.element(page.getByRole('button', { name: 'Synced from catalog' }))
 			.not.toBeInTheDocument();
+	});
+
+	it('shows a basic user that a catalog-synced vMCP is unavailable instead of connected', async () => {
+		// The server reports the missing source, and hides the status of the component the user cannot see.
+		const vmcp = {
+			...createNeedsUpdateVmcp(),
+			sourceURL: 'https://github.com/example/catalog',
+			status: { ready: false, sourceMissing: true, components: [] }
+		};
+		await renderCard({
+			groups: [Group.USER],
+			vmcp,
+			instances: [createInstance('vmcpi-1')]
+		});
+
+		await expect.element(page.getByText('Unavailable', { exact: true })).toBeVisible();
+		await expect.element(page.getByText('Connected')).not.toBeInTheDocument();
+		await expectConnectEnabled(false);
+		await page.getByRole('button', { name: 'Connect', exact: true }).hover({ force: true });
+		await expect
+			.element(page.getByText('This vMCP is unavailable until an administrator repairs it'))
+			.toBeInTheDocument();
+	});
+
+	it('keeps a catalog-synced vMCP connectable while it is not ready for another reason', async () => {
+		const vmcp = {
+			...createNeedsUpdateVmcp(),
+			sourceURL: 'https://github.com/example/catalog',
+			status: { ready: false, components: [] }
+		};
+		await renderCard({
+			groups: [Group.USER],
+			vmcp,
+			instances: [createInstance('vmcpi-1')]
+		});
+
+		await expect.element(page.getByText('Connected')).toBeVisible();
+		await expect.element(page.getByText('Unavailable', { exact: true })).not.toBeInTheDocument();
+		await expectConnectEnabled(true);
 	});
 
 	it('hides update action for non-owners without admin access', async () => {

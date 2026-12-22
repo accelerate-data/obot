@@ -15,22 +15,23 @@
 		type MCPCatalogEntry,
 		type MCPServerInstance,
 		type OrgUser,
-		type MCPCatalogEntryServerManifest
+		type MCPCatalogEntryServerManifest,
+		type RemoteCatalogConfigAdmin
 	} from '$lib/services';
 	import type { OpenAPIImportDraft } from '$lib/services/openapi';
 	import {
 		getMCPDisplayName,
-		getManifestConfiguration,
 		getServerTypeLabel,
 		getSource,
+		getTemporaryInstanceBody,
+		getTemporaryInstanceForm,
 		isMultiUserCatalogEntry,
 		isDeprecatedMCPServer,
 		isMultiUserServer,
 		getMcpValueLabel,
 		isMcpLoginURL
 	} from '$lib/services/user/mcp';
-	import { profile } from '$lib/stores';
-	import { success } from '$lib/stores/success';
+	import { profile, notifications } from '$lib/stores';
 	import { goto } from '$lib/url';
 	import { openUrl, isOwnSingleUserServer } from '$lib/utils';
 	import Confirm from '../Confirm.svelte';
@@ -50,6 +51,7 @@
 	import CatalogServerForm from './CatalogServerForm.svelte';
 	import McpServerEntryTroubleshooting from './McpServerEntryTroubleshooting.svelte';
 	import McpServerInstances from './McpServerInstances.svelte';
+	import { SyncedTunnelAssignment, isSyncedTunnelEligible } from './syncedTunnelAssignment.svelte';
 	import {
 		CircleAlert,
 		ChevronLeft,
@@ -65,6 +67,7 @@
 		ExternalLink,
 		X
 	} from '@lucide/svelte';
+	import type { Snippet } from 'svelte';
 	import { onMount, untrack } from 'svelte';
 	import { twMerge } from 'tailwind-merge';
 
@@ -80,7 +83,7 @@
 		disableAddFromToolsLabel?: string;
 		onAddFromTools?: () => void;
 		onCancel?: () => void;
-		onSubmit?: (id: string, isMultiUserEntry: boolean, message?: string) => void;
+		onSubmit?: (id: string, isMultiUserEntry: boolean, message?: string, name?: string) => void;
 		hasExistingConfigured?: boolean;
 		isDialogView?: boolean;
 		limitViews?: string[];
@@ -89,6 +92,8 @@
 		allowMultiUserServerConfigurationEdit?: boolean;
 		connectOnly?: boolean;
 		hideTitleBarAction?: boolean;
+		// Rendered right after the server name in the title bar.
+		titleActions?: Snippet;
 	}
 
 	let {
@@ -98,7 +103,7 @@
 		entity = 'catalog',
 		type,
 		initialOpenAPIImport,
-		readonly,
+		readonly: readonlyProp,
 		disableAddFromTools,
 		disableAddFromToolsLabel,
 		onAddFromTools,
@@ -111,10 +116,12 @@
 		configuredServers,
 		allowMultiUserServerConfigurationEdit,
 		connectOnly,
-		hideTitleBarAction = false
+		hideTitleBarAction = false,
+		titleActions
 	}: Props = $props();
 
 	let entry = $state(untrack(() => initialEntry));
+	let readonly = $derived(readonlyProp || entry?.manifest.runtime === 'builtin');
 	let lastSyncedInitialEntry: MCPCatalogEntry | MCPCatalogServer | undefined = undefined;
 
 	$effect(() => {
@@ -167,6 +174,29 @@
 	let oauthDialog = $state<ReturnType<typeof ResponsiveDialog>>();
 	let oauthURL = $state<string>();
 
+	// Only administrators and read-only administrators may read a synced entry's tunnel assignment; auditors may not.
+	let syncedTunnel = $derived(
+		entity === 'catalog' &&
+			id &&
+			isSyncedTunnelEligible(entry) &&
+			(profile.current.isAdmin?.() || profile.current.groups.includes(Group.ADMIN_READONLY))
+			? new SyncedTunnelAssignment(id, entry)
+			: undefined
+	);
+	$effect(() => {
+		syncedTunnel?.load();
+	});
+	let tunnelRequired = $derived(
+		!!entry &&
+			'isCatalogEntry' in entry &&
+			!!(entry.manifest.remoteConfig as RemoteCatalogConfigAdmin | undefined)?.tunnelRequired
+	);
+
+	function openTunnelPicker() {
+		syncedTunnel?.reveal();
+		handleSelectionChange('configuration');
+	}
+
 	let staticOauthConfigModal = $state<ReturnType<typeof StaticOAuthConfigureModal>>();
 	let staticOauthStatus = $state<MCPServerOAuthCredentialStatus>();
 
@@ -212,6 +242,15 @@
 	);
 
 	let deploymentToDisplayTools = $state<MCPCatalogServer>();
+
+	// Admin read-only users and auditors may inspect other users' servers but not connect to them, and listing a
+	// server's live tools connects to it, so they see the tool preview instead. Their own single-user servers and
+	// deployments, which they may connect to, still show live tools.
+	let toolPreviewOnly = $derived.by(() => {
+		if (!profile.current?.isAdminReadonly?.()) return false;
+		const displayed = server ?? deploymentToDisplayTools ?? entry;
+		return !(displayed && isOwnSingleUserServer(displayed, profile.current?.id));
+	});
 	let showRegenerateToolsButton = $derived(
 		entry &&
 			!server &&
@@ -439,18 +478,6 @@
 		}
 	}
 
-	function compileTemporaryInstanceBody() {
-		return {
-			url: configureForm?.url,
-			config: [...(configureForm?.headers ?? []), ...(configureForm?.envs ?? [])].reduce<
-				Record<string, string>
-			>((acc, curr) => {
-				acc[curr.key] = curr.value;
-				return acc;
-			}, {})
-		};
-	}
-
 	async function handleVisibilityChange() {
 		if (!entry || !id) return;
 		if (document.visibilityState !== 'visible' || isMcpLoginURL(oauthURL ?? '')) return;
@@ -482,7 +509,7 @@
 		error = undefined;
 		showButtonInlineError = false;
 		saving = true;
-		const body = compileTemporaryInstanceBody();
+		const body = getTemporaryInstanceBody(configureForm);
 		try {
 			const result =
 				entity === 'workspace'
@@ -536,31 +563,9 @@
 	function handleInitTemporaryInstance() {
 		if (!entry) return;
 
-		const hostname =
-			entry?.manifest?.remoteConfig &&
-			'hostname' in entry.manifest.remoteConfig &&
-			entry.manifest.remoteConfig.hostname;
-
-		const { env, headers } = getManifestConfiguration(entry.manifest);
-		configureForm = {
-			name: '',
-			envs: env.map((env) => ({
-				...env,
-				value: ''
-			})),
-			headers: headers.map((header) => ({
-				...header,
-				value: ''
-			})),
-			...(hostname ? { hostname, url: '' } : {})
-		};
-
-		const needsEnvValue = configureForm.envs?.some((env) => !env.value);
-		const needsHeaderValue = configureForm.headers?.some((header) => !header.value);
-		const hasConfigFields =
-			type !== 'multi' &&
-			(needsEnvValue || needsHeaderValue || (configureForm as LaunchFormData).hostname);
-		if (hasConfigFields) {
+		const { form, needsForm } = getTemporaryInstanceForm(entry.manifest);
+		configureForm = form;
+		if (type !== 'multi' && needsForm) {
 			configDialog?.open();
 		} else {
 			handleLaunchTemporaryInstance(true);
@@ -638,10 +643,15 @@
 		}
 	}
 
+	function entryLabel(entry: MCPCatalogEntry | MCPCatalogServer) {
+		if ('isCatalogEntry' in entry) return entry.manifest.name?.trim() || entry.id;
+		return entry.alias?.trim() || entry.manifest.name?.trim() || entry.id;
+	}
+
 	function handleSubmit(updatedEntry: MCPCatalogEntry | MCPCatalogServer, message?: string) {
 		if (onSubmit) {
 			const isMultiUserEntry = !('isCatalogEntry' in updatedEntry);
-			onSubmit(updatedEntry.id, isMultiUserEntry, message);
+			onSubmit(updatedEntry.id, isMultiUserEntry, message, entryLabel(updatedEntry));
 		} else {
 			entry = updatedEntry;
 
@@ -666,7 +676,7 @@
 					.catch(() => {});
 			}
 			if (message) {
-				success.add(message);
+				notifications.add(message, 'success');
 			}
 		}
 	}
@@ -694,6 +704,7 @@
 						{getMCPDisplayName(entry)}
 					{/if}
 				</h1>
+				{@render titleActions?.()}
 				<div class="pill-rounded">
 					{getMcpValueLabel(getServerTypeLabel(entry))}
 				</div>
@@ -725,6 +736,66 @@
 				>
 					<Trash2 class="size-4" />
 				</IconButton>
+			{/if}
+		</div>
+	{/if}
+
+	{#if tunnelRequired && entry && 'isCatalogEntry' in entry && entry.detached}
+		<!-- Detaching clears the assignment on purpose. Only Git entries can require a tunnel, and an entry that requires
+		one can't be adopted, so there is nothing to assign here. -->
+		<div class="border-base-300 flex items-center gap-3 rounded-lg border p-4">
+			<Info class="size-5 shrink-0" />
+			<div class="flex-1">
+				<p class="text-sm font-medium">{m.mcps_catalog_tunnel_detached_title()}</p>
+				<p class="text-muted-foreground mt-1 text-xs">
+					{m.mcps_catalog_tunnel_detached_description()}
+				</p>
+			</div>
+		</div>
+	{:else if tunnelRequired}
+		{@const assignment = syncedTunnel?.assignment}
+		{@const loaded = syncedTunnel && !syncedTunnel.loading}
+		{@const loadError = syncedTunnel?.loadError}
+		{@const healthy = loaded && !loadError && assignment?.valid}
+		<div
+			class="flex items-center gap-3 rounded-lg border p-4 {healthy
+				? 'border-base-300'
+				: 'border-warning bg-warning/10'}"
+		>
+			<Info class="size-5 shrink-0 {healthy ? '' : 'text-warning'}" />
+			<div class="flex-1">
+				<p class="text-sm font-medium">
+					{#if healthy && assignment}
+						{m.mcps_catalog_tunnel_assigned_title({ tunnel: assignment.tunnelName })}
+					{:else if loaded && (assignment || loadError)}
+						{m.mcps_catalog_tunnel_invalid_title()}
+					{:else}
+						{m.mcps_catalog_tunnel_required_title()}
+					{/if}
+				</p>
+				<p class="text-muted-foreground mt-1 text-xs">
+					{#if healthy}
+						{m.mcps_catalog_tunnel_assigned_description()}
+					{:else if loaded && loadError}
+						{m.mcps_catalog_synced_tunnel_unavailable({ error: loadError })}
+					{:else if loaded && assignment}
+						{syncedTunnel?.urlChanged
+							? m.mcps_catalog_synced_tunnel_url_changed({ url: assignment.currentURL })
+							: assignment.reason}
+					{:else}
+						{m.mcps_catalog_tunnel_required_description()}
+					{/if}
+				</p>
+			</div>
+			{#if syncedTunnel && tabs.some((tab) => tab.view === 'configuration')}
+				<button
+					type="button"
+					class="btn btn-secondary flex items-center gap-1.5 font-normal"
+					onclick={openTunnelPicker}
+				>
+					<Settings class="size-4" />
+					{assignment ? m.mcps_catalog_tunnel_manage() : m.mcps_catalog_tunnel_assign()}
+				</button>
 			{/if}
 		</div>
 	{/if}
@@ -886,6 +957,7 @@
 			hideTitle={Boolean(entry)}
 			onConfigureOAuth={handleConfigureOAuth}
 			{canConfigureOAuthCredentials}
+			{syncedTunnel}
 		>
 			{#snippet readonlyMessage()}
 				{#if entry && 'sourceURL' in entry && !!entry.sourceURL && !entry.detached}
@@ -1153,6 +1225,7 @@
 				server={server ?? deploymentToDisplayTools}
 				showToolNameIssues={false}
 				previewOverride={previewToolsOverride}
+				previewOnly={toolPreviewOnly}
 			>
 				{#snippet noToolsContent()}
 					{#if onAddFromTools}
@@ -1235,7 +1308,7 @@
 {/snippet}
 
 {#snippet troubleshootingView()}
-	<McpServerEntryTroubleshooting {entry} {server} servers={ownedDeployments} />
+	<McpServerEntryTroubleshooting {entry} {server} {id} {entity} />
 {/snippet}
 
 <Confirm

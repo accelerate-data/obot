@@ -127,3 +127,6 @@ pkg/api/handlers TestConfigureGenericOAuthIssuerChangeRequiresTrustReconfirmatio
 pkg/api/handlers TestStageGenericOAuthIssuerChangeRequiresTrustReconfirmation VD-7833 O1 removed the trust-reconfirmation gate on issuer change; nothing is linked by email to protect
 pkg/api/handlers TestRequireGenericOAuthTrustReconfirmationRejectsIssuerChangeWithoutTrust VD-7833 O1 removed the trust-reconfirmation gate on issuer change; nothing is linked by email to protect
 pkg/api/handlers TestRequireGenericOAuthTrustReconfirmationAllowsIssuerChangeWithTrust VD-7833 O1 removed the trust-reconfirmation gate on issuer change; nothing is linked by email to protect
+
+# v0.30.0: upstream replaced cross-replica composite loopback forwarding with signed handoff tokens.
+pkg/api/handlers/mcpgateway TestProxyCompositeForwardingPreservesScopedLoopbackBearer superseded by upstream handoff-token forwarding tests (TestRestoreHandoffRequiresATokenBoundToThisConnection and pkg/tunnel composite tests)

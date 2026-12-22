@@ -1,6 +1,6 @@
 import { UserService } from '$lib/services';
 import { resolveVMcpComponents } from '$lib/services/vmcps/utils';
-import { errors, vmcpInstances } from '$lib/stores';
+import { notifications, vmcpInstances } from '$lib/stores';
 import { setUrlParamAndUpdateUrl } from '$lib/url';
 import { createMCPCatalogEntry, createVMCP } from '../../../tests/helpers/mcp';
 import { preparePageData } from '../../../tests/helpers/pageData';
@@ -61,6 +61,55 @@ describe('VMcpList.svelte', () => {
 		await expect.element(page.getByText('GitHub', { exact: true }).first()).toBeVisible();
 	});
 
+	it('shows a catalog-synced vMCP with a missing catalog entry as unavailable', async () => {
+		const catalog = { sourceURL: 'https://github.com/example/catalog' };
+		await preparePageData();
+		vmcpInstances.current = { items: [], loading: false };
+		render(VMcpList, {
+			items: [
+				createVMCP(
+					{
+						...catalog,
+						id: 'vmcp-missing',
+						displayName: 'Missing vMCP',
+						status: { ready: false, sourceMissing: true }
+					},
+					[github]
+				),
+				// Not ready for another reason, such as a deployment in progress, so still connectable.
+				createVMCP(
+					{
+						...catalog,
+						id: 'vmcp-deploying',
+						displayName: 'Deploying vMCP',
+						status: { ready: false }
+					},
+					[slack]
+				)
+			],
+			components: resolveVMcpComponents,
+			usersMap: new Map(),
+			variant: 'table'
+		});
+
+		const missing = page.getByRole('row').filter({ hasText: 'Missing vMCP' });
+		const deploying = page.getByRole('row').filter({ hasText: 'Deploying vMCP' });
+		await expect.element(missing.getByText('Unavailable', { exact: true })).toBeVisible();
+		await expect
+			.element(missing.getByRole('button', { name: 'Connect', exact: true }))
+			.toBeDisabled();
+		await missing.getByRole('button', { name: 'Connect', exact: true }).hover({ force: true });
+		await expect
+			.element(page.getByText('This vMCP is unavailable until an administrator repairs it'))
+			.toBeInTheDocument();
+		await expect
+			.element(deploying.getByText('Unavailable', { exact: true }))
+			.not.toBeInTheDocument();
+		await expect
+			.element(deploying.getByRole('button', { name: 'Connect', exact: true }))
+			.toBeEnabled();
+	});
+
 	it('cancels an in-flight connect lookup when connecting to another vMCP', async () => {
 		let releaseAlpha!: () => void;
 		const alphaPending = new Promise<void>((resolve) => {
@@ -76,7 +125,7 @@ describe('VMcpList.svelte', () => {
 			http.get('/api/vmcps/vmcp-beta', () => HttpResponse.json(beta))
 		);
 		const getVMCP = vi.spyOn(UserService, 'getVMCP');
-		errors.items = [];
+		notifications.items = [];
 		try {
 			await preparePageData();
 			vmcpInstances.current = { items: [], loading: false };
@@ -107,7 +156,7 @@ describe('VMcpList.svelte', () => {
 			await expect.element(dialog.getByText('Beta vMCP', { exact: true })).toBeVisible();
 			releaseAlpha();
 			await expect.element(dialog.getByText('Alpha vMCP', { exact: true })).not.toBeInTheDocument();
-			expect(errors.items.map((item) => item.message)).not.toContain('Failed to load vMCP.');
+			expect(notifications.items.map((item) => item.message)).not.toContain('Failed to load vMCP.');
 		} finally {
 			releaseAlpha();
 			getVMCP.mockRestore();
@@ -118,7 +167,7 @@ describe('VMcpList.svelte', () => {
 describe.each(['grid', 'table'] as const)('VMcpList %s reauthentication', (variant) => {
 	afterEach(() => {
 		vi.restoreAllMocks();
-		errors.items = [];
+		notifications.items = [];
 	});
 	async function renderConnectedList(connected = true) {
 		await preparePageData();
@@ -253,7 +302,7 @@ describe.each(['grid', 'table'] as const)('VMcpList %s reauthentication', (varia
 		await page.getByRole('button', { name: 'Actions for Mail vMCP', exact: true }).click();
 		await page.getByRole('button', { name: 'Reauthenticate', exact: true }).click();
 		await vi.waitFor(() =>
-			expect(errors.items.map((item) => item.message)).toContain('Failed to load vMCP.')
+			expect(notifications.items.map((item) => item.message)).toContain('Failed to load vMCP.')
 		);
 		expect(clearOAuth).not.toHaveBeenCalled();
 	});

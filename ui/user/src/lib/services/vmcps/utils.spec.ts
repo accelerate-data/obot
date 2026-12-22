@@ -26,11 +26,16 @@ import {
 	sortMcpServers,
 	sortVMcps,
 	vmcpComponentDiffServers,
+	vmcpTunnelAssignmentErrors,
+	vmcpComponentForConnection,
+	vmcpComponentsForConnection,
 	vmcpComponentStatus,
 	vmcpConnectURL,
 	vmcpHasUserAllowedConfiguration,
 	vmcpInstanceNeedsUserConfiguration,
+	vmcpHasMissingCatalogEntry,
 	vmcpNeedsAdminConfiguration,
+	vmcpNeedsCatalogSync,
 	vmcpNeedsUpdate,
 	vmcpOutdatedComponents,
 	vmcpUpdateConfigurationTargets
@@ -649,6 +654,58 @@ describe('vmcpHasUserAllowedConfiguration', () => {
 	});
 });
 
+describe('vmcpComponentForConnection', () => {
+	function hostnameVMcp(remoteConfig: { hostname?: string; fixedURL?: string }) {
+		const vmcp = createVMCP({ id: 'vmcp-hostname' });
+		vmcp.components![0].catalogEntry.manifest.runtime = 'remote';
+		vmcp.components![0].catalogEntry.manifest.remoteConfig = remoteConfig;
+		return vmcp;
+	}
+
+	it('asks each connection for the URL of a hostname-constrained remote', () => {
+		const vmcp = hostnameVMcp({ hostname: 'gitmcp.io' });
+		expect(vmcpHasUserAllowedConfiguration(vmcp)).toBe(true);
+
+		const component = vmcpComponentForConnection(vmcp.components![0]);
+		expect(component.configuration).toEqual([{ key: '__url', policy: 'userAllowed' }]);
+		expect(component.catalogEntry.manifest.config).toEqual([
+			expect.objectContaining({
+				key: '__url',
+				name: 'Server URL',
+				description: 'URL must have hostname gitmcp.io',
+				usage: 'interpolated',
+				required: true
+			})
+		]);
+		// The vMCP itself is unchanged, so saving it never stores the connection's field.
+		expect(vmcp.components![0].configuration).toBeUndefined();
+
+		// A component that already carries the field is not given a second one.
+		expect(vmcpComponentForConnection(component)).toEqual(component);
+	});
+
+	it('asks only for the URLs the backend lists for the connection', () => {
+		const vmcp = hostnameVMcp({ hostname: 'gitmcp.io' });
+		const id = vmcp.components![0].id!;
+
+		// A migrated connection that retains a fixed URL is not asked for one.
+		vmcp.connectionURLComponents = [];
+		expect(vmcpHasUserAllowedConfiguration(vmcp)).toBe(false);
+		expect(vmcpComponentsForConnection(vmcp)[0]).toBe(vmcp.components![0]);
+
+		vmcp.connectionURLComponents = [id];
+		expect(vmcpComponentsForConnection(vmcp)[0].configuration).toEqual([
+			{ key: '__url', policy: 'userAllowed' }
+		]);
+	});
+
+	it('leaves remotes with a fixed URL unchanged', () => {
+		const vmcp = hostnameVMcp({ hostname: 'gitmcp.io', fixedURL: 'https://gitmcp.io/docs' });
+		expect(vmcpHasUserAllowedConfiguration(vmcp)).toBe(false);
+		expect(vmcpComponentForConnection(vmcp.components![0])).toBe(vmcp.components![0]);
+	});
+});
+
 describe('vmcpInstanceNeedsUserConfiguration', () => {
 	it('is true when the instance is missing required configuration', () => {
 		expect(vmcpInstanceNeedsUserConfiguration()).toBe(false);
@@ -769,6 +826,68 @@ describe('vmcpOutdatedComponents', () => {
 			vmcpComponentDiffServers(component, entry, { name: 'GitHub', needsUpdate: true }).fromServer
 				?.manifest.npxConfig?.package
 		).toBe('@example/github@2.0.0');
+	});
+});
+
+describe('tunnel assignments in the update diff', () => {
+	const remoteEntry = (tunnelName?: string) =>
+		createMCPCatalogEntry({
+			id: 'entry-1',
+			name: 'Inventory',
+			manifest: {
+				runtime: 'remote',
+				remoteConfig: { fixedURL: 'https://1.1.1.1/mcp', ...(tunnelName ? { tunnelName } : {}) }
+			}
+		});
+
+	it('shows the tunnel an administrator assigned, which the entry does not include', () => {
+		const vmcp = createVMCP({}, [remoteEntry()]);
+		const status = { name: 'Inventory', needsUpdate: true, updateTunnelName: 'mt1office' };
+
+		const { fromServer, toServer } = vmcpComponentDiffServers(
+			vmcp.components![0],
+			remoteEntry(),
+			status
+		);
+
+		expect(fromServer?.manifest.remoteConfig?.tunnelName).toBeUndefined();
+		expect(toServer?.manifest.remoteConfig?.tunnelName).toBe('mt1office');
+	});
+
+	it('keeps an adopted tunnel when the entry changes for another reason', () => {
+		const vmcp = createVMCP({}, [remoteEntry('mt1office')]);
+		const updated = remoteEntry();
+		updated.manifest.description = 'Updated';
+		const status = { name: 'Inventory', needsUpdate: true, updateTunnelName: 'mt1office' };
+
+		const { fromServer, toServer } = vmcpComponentDiffServers(vmcp.components![0], updated, status);
+
+		expect(fromServer?.manifest.remoteConfig?.tunnelName).toBe('mt1office');
+		expect(toServer?.manifest.remoteConfig?.tunnelName).toBe('mt1office');
+	});
+
+	it('shows a cleared assignment removing the tunnel', () => {
+		const vmcp = createVMCP({}, [remoteEntry('mt1office')]);
+		const status = { name: 'Inventory', needsUpdate: true, updateTunnelName: '' };
+
+		const { toServer } = vmcpComponentDiffServers(vmcp.components![0], remoteEntry(), status);
+
+		expect(toServer?.manifest.remoteConfig).not.toHaveProperty('tunnelName');
+	});
+
+	it('lists components whose tunnel assignment cannot be adopted', () => {
+		const vmcp = createVMCP({
+			status: {
+				components: [
+					{ name: 'Inventory', tunnelAssignmentError: 'tunnel "mt1office" does not allow the URL' },
+					{ name: 'Other' }
+				]
+			}
+		});
+
+		expect(vmcpTunnelAssignmentErrors(vmcp)).toEqual([
+			{ name: 'Inventory', error: 'tunnel "mt1office" does not allow the URL' }
+		]);
 	});
 });
 
@@ -1083,5 +1202,60 @@ describe('configurationWithRevealedValues', () => {
 				secretBinding: { name: 'gitlab-secret', key: 'gitlab_key' }
 			}
 		]);
+	});
+});
+
+describe('vmcpNeedsCatalogSync', () => {
+	const connectionSnapshot = { manifest: { name: 'GitHub', runtime: 'npx' as const } };
+
+	it('is false when outdated components only hold older connection snapshots', () => {
+		const vmcp = createVMCP({
+			status: {
+				components: [
+					{ name: 'GitHub', needsUpdate: true, connectionSnapshot },
+					{ name: 'Jira', needsUpdate: false }
+				]
+			}
+		});
+		expect(vmcpNeedsCatalogSync(vmcp)).toBe(false);
+	});
+
+	it('is true when a component catalog entry is missing', () => {
+		const vmcp = createVMCP({
+			status: {
+				components: [
+					{ name: 'GitHub', needsUpdate: true, connectionSnapshot },
+					{ name: 'Jira', sourceMissing: true }
+				]
+			}
+		});
+		expect(vmcpNeedsCatalogSync(vmcp)).toBe(true);
+	});
+
+	it('is true when a component is behind its catalog entry', () => {
+		const vmcp = createVMCP({
+			status: {
+				components: [
+					{ name: 'GitHub', needsUpdate: true, connectionSnapshot },
+					{ name: 'Jira', needsUpdate: true }
+				]
+			}
+		});
+		expect(vmcpNeedsCatalogSync(vmcp)).toBe(true);
+	});
+});
+
+describe('vmcpHasMissingCatalogEntry', () => {
+	it('reports a component whose catalog entry is missing', () => {
+		expect(
+			vmcpHasMissingCatalogEntry(
+				createVMCP({ status: { components: [{ name: 'Jira', sourceMissing: true }] } })
+			)
+		).toBe(true);
+		expect(
+			vmcpHasMissingCatalogEntry(
+				createVMCP({ status: { components: [{ name: 'Jira', needsUpdate: true }] } })
+			)
+		).toBe(false);
 	});
 });

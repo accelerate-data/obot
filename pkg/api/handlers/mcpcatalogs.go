@@ -11,10 +11,13 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/obot-platform/nah/pkg/name"
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/accesscontrolrule"
+	"github.com/obot-platform/obot/pkg/adminmcp"
 	"github.com/obot-platform/obot/pkg/api"
+	"github.com/obot-platform/obot/pkg/api/operations"
 	mcpcataloghandler "github.com/obot-platform/obot/pkg/controller/handlers/mcpcatalog"
 	gclient "github.com/obot-platform/obot/pkg/gateway/client"
 	"github.com/obot-platform/obot/pkg/mcp"
@@ -138,19 +141,30 @@ func (*MCPCatalogHandler) Get(req api.Context) error {
 
 // Refresh refreshes a catalog to sync its entries.
 func (h *MCPCatalogHandler) Refresh(req api.Context) error {
-	catalogName := req.PathValue("catalog_id")
+	return requestMCPCatalogSync(req, nil)
+}
 
-	var catalog v1.MCPCatalog
-	if err := req.Get(&catalog, catalogName); err != nil {
-		return fmt.Errorf("failed to get catalog: %w", err)
-	}
-
-	if catalog.Annotations == nil {
-		catalog.Annotations = make(map[string]string)
-	}
-	catalog.Annotations[v1.MCPCatalogSyncAnnotation] = "true"
-
-	return req.Update(&catalog)
+func requestMCPCatalogSync(req api.Context, expectedSourceRevision *string) error {
+	// A new value forces a resource version change even while another sync
+	// request is pending, so that sync cannot accidentally clear the newer request.
+	requestID := uuid.NewString()
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var catalog v1.MCPCatalog
+		if err := req.Get(&catalog, req.PathValue("catalog_id")); err != nil {
+			return fmt.Errorf("failed to get catalog: %w", err)
+		}
+		if expectedSourceRevision != nil {
+			source := req.URL.Query().Get("sourceURL")
+			if !slices.Contains(catalog.Spec.SourceURLs, source) || catalog.TunnelSourceRevision(source) != *expectedSourceRevision {
+				return types.NewErrHTTP(http.StatusConflict, "catalog source changed while saving tunnel assignment")
+			}
+		}
+		if catalog.Annotations == nil {
+			catalog.Annotations = make(map[string]string, 1)
+		}
+		catalog.Annotations[v1.MCPCatalogSyncAnnotation] = requestID
+		return req.Update(&catalog)
+	})
 }
 
 // Update updates a catalog (admin only, default catalog only).
@@ -174,6 +188,11 @@ func (h *MCPCatalogHandler) Update(req api.Context) error {
 	if err := normalizeAndValidateCatalogSourceURLs(manifest.SourceURLs, h.defaultCatalogPath); err != nil {
 		return err
 	}
+	for _, sourceURL := range manifest.SourceURLs {
+		if mcp.SourceIDForURL(sourceURL) == mcp.ObotCatalogSourceID {
+			return types.NewErrBadRequest("catalog source ID %q is reserved", mcp.ObotCatalogSourceID)
+		}
+	}
 	remapCatalogSourceValues(originalSourceURLs, manifest.SourceURLs, manifest.SourceURLCredentials)
 	remapCatalogSourceValues(originalSourceURLs, manifest.SourceURLs, manifest.SourceURLGitCredentialIDs)
 	if err := validateCatalogGitCredentials(req, manifest.SourceURLs, manifest.SourceURLGitCredentialIDs); err != nil {
@@ -189,7 +208,7 @@ func (h *MCPCatalogHandler) Update(req api.Context) error {
 	newTokens := mergeCatalogTokens(manifest.SourceURLs, manifest.SourceURLCredentials, existingCred.Secrets)
 	removeSharedCredentialTokens(newTokens, manifest.SourceURLGitCredentialIDs)
 
-	catalog.Spec.SourceURLs = manifest.SourceURLs
+	catalog.SetSources(manifest.SourceURLs)
 	catalog.Spec.SourceURLGitCredentialIDs = manifest.SourceURLGitCredentialIDs
 
 	if err := req.Update(&catalog); err != nil {
@@ -208,74 +227,16 @@ func (h *MCPCatalogHandler) ListEntries(req api.Context) error {
 	catalogName := req.PathValue("catalog_id")
 	workspaceID := req.PathValue("workspace_id")
 	minimal := req.URL.Query().Get("minimal") == "true"
-	var powerUserID string
+	all := req.URL.Query().Get("all") == "true"
 
-	// Verify the scope exists
-	if catalogName != "" {
-		if err := req.Get(&v1.MCPCatalog{}, catalogName); err != nil {
-			return fmt.Errorf("failed to get catalog: %w", err)
-		}
-	} else if workspaceID != "" {
-		var workspace v1.PowerUserWorkspace
-		if err := req.Get(&workspace, workspaceID); err != nil {
-			return fmt.Errorf("failed to get workspace: %w", err)
-		}
-		powerUserID = workspace.Spec.UserID
-	} else {
-		return types.NewErrBadRequest("either catalog_id or workspace_id is required")
+	list, powerUserID, err := operations.ListCatalogEntries(req.Context(), req.Storage, req.User, catalogName, workspaceID, all, h.acrHelper)
+	if err != nil {
+		return err
 	}
-
-	var fieldSelector kclient.MatchingFields
-	if catalogName != "" {
-		fieldSelector = kclient.MatchingFields{"spec.mcpCatalogName": catalogName}
-	} else if workspaceID != "" {
-		fieldSelector = kclient.MatchingFields{"spec.powerUserWorkspaceID": workspaceID}
-	} else {
-		return types.NewErrBadRequest("either catalog_id or workspace_id is required")
+	entries := make([]types.MCPServerCatalogEntry, 0, len(list))
+	for _, entry := range list {
+		entries = append(entries, convertMCPServerCatalogEntryForList(entry, workspaceID, powerUserID, minimal))
 	}
-
-	var list v1.MCPServerCatalogEntryList
-	if err := req.List(&list, fieldSelector); err != nil {
-		return fmt.Errorf("failed to list entries: %w", err)
-	}
-
-	// Allow admins/auditors to bypass ACR filtering with ?all=true
-	if (req.UserIsAdmin() || req.UserIsAuditor()) && req.URL.Query().Get("all") == "true" {
-		entries := make([]types.MCPServerCatalogEntry, 0, len(list.Items))
-		for _, entry := range list.Items {
-			entries = append(entries, convertMCPServerCatalogEntryForList(entry, workspaceID, powerUserID, minimal))
-		}
-		return req.Write(types.MCPServerCatalogEntryList{Items: entries})
-	}
-
-	// Apply ACR filtering for regular users and for admins without ?all=true
-	entries := make([]types.MCPServerCatalogEntry, 0, len(list.Items))
-	for _, entry := range list.Items {
-		var (
-			err       error
-			hasAccess bool
-		)
-
-		// Check default catalog entries
-		if entry.Spec.MCPCatalogName != "" {
-			hasAccess, err = h.acrHelper.UserHasAccessToMCPServerCatalogEntryInCatalog(req.User, entry.Name, entry.Spec.MCPCatalogName)
-		} else if entry.Spec.PowerUserWorkspaceID != "" {
-			// Check workspace-scoped entries
-			hasAccess, err = h.acrHelper.UserHasAccessToMCPServerCatalogEntryInWorkspace(req.Context(), req.User, entry.Name, entry.Spec.PowerUserWorkspaceID)
-		}
-		if err != nil {
-			return err
-		}
-
-		if hasAccess {
-			// Hide catalog entries that require OAuth credentials that haven't been configured (non-admins only).
-			if !req.UserIsAdmin() && entryRequiresStaticOAuthCreds(entry) {
-				continue
-			}
-			entries = append(entries, convertMCPServerCatalogEntryForList(entry, workspaceID, powerUserID, minimal))
-		}
-	}
-
 	return req.Write(types.MCPServerCatalogEntryList{Items: entries})
 }
 
@@ -571,6 +532,11 @@ func (h *MCPCatalogHandler) AcceptEntryOwnership(req api.Context) error {
 	if !entry.Spec.Detached {
 		return types.NewErrBadRequest("entry is not detached")
 	}
+	// Only Git-synced entries may require a tunnel, and dropping the requirement would let its private URL be reached
+	// directly, so ownership is refused rather than leaving an entry that cannot be saved.
+	if remote := entry.Spec.Manifest.RemoteConfig; remote != nil && remote.TunnelRequired {
+		return types.NewErrBadRequest("ownership cannot be accepted while the entry sets remoteConfig.tunnelRequired")
+	}
 
 	acceptCatalogEntryOwnership(&entry)
 	if err := req.Update(&entry); err != nil {
@@ -703,7 +669,8 @@ func (h *MCPCatalogHandler) GetEntryCapacity(req api.Context) error {
 	if entry.Spec.MCPCatalogName != catalogName {
 		return types.NewErrBadRequest("entry does not belong to catalog")
 	}
-	if entry.Spec.Manifest.Runtime == types.RuntimeRemote || entry.Spec.Manifest.Runtime == types.RuntimeComposite {
+	switch entry.Spec.Manifest.Runtime {
+	case types.RuntimeRemote, types.RuntimeComposite, types.RuntimeBuiltin:
 		return types.NewErrBadRequest("capacity is only supported for hosted catalog entries")
 	}
 
@@ -935,6 +902,10 @@ func (h *MCPCatalogHandler) GenerateToolPreviews(req api.Context) error {
 		return types.NewErrBadRequest("entry is not editable")
 	}
 
+	if entry.Spec.Manifest.Runtime == types.RuntimeBuiltin {
+		return req.Write(ConvertMCPServerCatalogEntry(entry))
+	}
+
 	if entry.Spec.Manifest.Runtime == types.RuntimeComposite {
 		return types.NewErrBadRequest("composite catalog entries are no longer supported")
 	}
@@ -952,6 +923,14 @@ func (h *MCPCatalogHandler) GenerateToolPreviews(req api.Context) error {
 	if catalogName == "" {
 		catalogName = entry.Spec.PowerUserWorkspaceID
 	}
+	// An invalid assignment is the caller's to fix, so it is a 400. A failed check is ours, and must not let the preview
+	// run with an unchecked manifest.
+	effectiveManifest, err := mcpcatalog.EffectiveManifest(req.Context(), req.Storage, &entry, &entry)
+	if tunnel.IsInvalidReference(err) {
+		return types.NewErrBadRequest("invalid tunnel assignment: %v", err)
+	} else if err != nil {
+		return fmt.Errorf("check the tunnel assignment: %w", err)
+	}
 	validationOptions, err := ValidationOptionsWithResourceMaximums(req, h.sessionManager)
 	if err != nil {
 		return err
@@ -966,7 +945,7 @@ func (h *MCPCatalogHandler) GenerateToolPreviews(req api.Context) error {
 		req.User.GetUID(),
 		entry.Name,
 		catalogName,
-		entry.Spec.Manifest,
+		effectiveManifest,
 		configRequest.Config,
 		configRequest.URL,
 		h.serverURL,
@@ -1077,11 +1056,19 @@ func (h *MCPCatalogHandler) GenerateToolPreviewsOAuthURL(req api.Context) error 
 	if catalogName == "" {
 		catalogName = entry.Spec.PowerUserWorkspaceID
 	}
+	// An invalid assignment is the caller's to fix, so it is a 400. A failed check is ours, and must not let the preview
+	// run with an unchecked manifest.
+	effectiveManifest, err := mcpcatalog.EffectiveManifest(req.Context(), req.Storage, &entry, &entry)
+	if tunnel.IsInvalidReference(err) {
+		return types.NewErrBadRequest("invalid tunnel assignment: %v", err)
+	} else if err != nil {
+		return fmt.Errorf("check the tunnel assignment: %w", err)
+	}
 	validationOptions, err := ValidationOptionsWithResourceMaximums(req, h.sessionManager)
 	if err != nil {
 		return err
 	}
-	server, serverConfig, err := tempServerAndConfig(req.Context(), req.Storage, req.LocalK8sClient, req.GatewayClient, req.ObotNamespace, h.secretBindingAllowedLabel, req.User.GetUID(), entry.Name, catalogName, entry.Spec.Manifest, configRequest.Config, configRequest.URL, h.serverURL, validationOptions)
+	server, serverConfig, err := tempServerAndConfig(req.Context(), req.Storage, req.LocalK8sClient, req.GatewayClient, req.ObotNamespace, h.secretBindingAllowedLabel, req.User.GetUID(), entry.Name, catalogName, effectiveManifest, configRequest.Config, configRequest.URL, h.serverURL, validationOptions)
 	if err != nil {
 		return types.NewErrBadRequest("failed to create temporary server and config: %v", err)
 	}
@@ -1104,6 +1091,14 @@ func (h *MCPCatalogHandler) GenerateVMCPComponentToolPreviews(req api.Context) e
 		return err
 	}
 
+	if serverConfig.Runtime == types.RuntimeBuiltin {
+		switch component.MCPServerCatalogEntryID {
+		case adminmcp.EntryID:
+			return h.writeVMCPComponentToolPreview(req, vmcp, component, adminmcp.ToolPreview())
+		default:
+			return types.NewErrNotFound("no built-in MCP server serves catalog entry %q", component.MCPServerCatalogEntryID)
+		}
+	}
 	if serverConfig.Runtime == types.RuntimeRemote {
 		oauthURL, err := h.oauthChecker.CheckForMCPToolAuth(req, server, serverConfig, "system", server.Name, "")
 		if err != nil {
@@ -1166,6 +1161,10 @@ func (h *MCPCatalogHandler) vmcpComponentToolPreviewConfig(req api.Context) (v1.
 	}
 	if component == nil {
 		return vmcp, types.VMCPComponent{}, v1.MCPServer{}, mcp.ServerConfig{}, types.NewErrNotFound("vMCP component not found")
+	}
+
+	if component.CatalogEntry.Manifest.Runtime == types.RuntimeBuiltin {
+		return vmcp, *component, v1.MCPServer{}, mcp.ServerConfig{Runtime: types.RuntimeBuiltin}, nil
 	}
 
 	manifest := component.CatalogEntry.Manifest.DeepCopy()
@@ -1427,7 +1426,7 @@ func convertMCPCatalog(catalog v1.MCPCatalog, tokenEnv map[string]string) types.
 		SourceURLGitCredentialIDs: catalog.Spec.SourceURLGitCredentialIDs,
 		LastSynced:                *types.NewTime(catalog.Status.LastSyncTime.Time),
 		SyncErrors:                catalog.Status.SyncErrors,
-		IsSyncing:                 catalog.Status.IsSyncing || catalog.Annotations[v1.MCPCatalogSyncAnnotation] == "true",
+		IsSyncing:                 catalog.Status.IsSyncing || catalog.Annotations[v1.MCPCatalogSyncAnnotation] != "",
 	}
 }
 
@@ -1449,18 +1448,6 @@ func normalizeMCPCatalogEntryName(name string) string {
 		name = strings.TrimRight(name, "-")
 	}
 	return name
-}
-
-// entryRequiresStaticOAuthCreds checks if a catalog entry requires OAuth credentials
-// that haven't been configured yet. Returns true if the entry should be hidden from non-admin users.
-func entryRequiresStaticOAuthCreds(entry v1.MCPServerCatalogEntry) bool {
-	// Check if the entry requires static OAuth
-	if entry.Spec.Manifest.RemoteConfig == nil || !entry.Spec.Manifest.RemoteConfig.StaticOAuthRequired {
-		return false
-	}
-
-	// Use the cached status field instead of doing a credential lookup
-	return !entry.Status.OAuthCredentialConfigured
 }
 
 // verifyOAuthCredentialAccess verifies that:

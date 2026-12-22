@@ -15,6 +15,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/obot-platform/obot/apiclient/types"
 	gclient "github.com/obot-platform/obot/pkg/gateway/client"
+	"github.com/obot-platform/obot/pkg/principal"
 	"github.com/obot-platform/obot/pkg/storage"
 	"github.com/obot-platform/obot/pkg/system"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -212,12 +213,32 @@ func (r *Context) UserIsAuditor() bool {
 	return slices.Contains(r.User.GetGroups(), types.GroupAuditor)
 }
 
+// UserIsReadonlyAdmin identifies holders of the add-on. Admins and Owners inherit the same read group.
+func (r *Context) UserIsReadonlyAdmin() bool {
+	return r.UserCanReadAsAdmin() && !r.UserIsAdmin()
+}
+
+// UserCanReadAsAdmin checks the read group shared by Read-Only Admin, Admin and Owner.
+func (r *Context) UserCanReadAsAdmin() bool {
+	return slices.Contains(r.User.GetGroups(), types.GroupAdminReadonly)
+}
+
+// UserCanViewAdmin reports whether the user may read the admin area: owners, admins, admin read-only users and
+// auditors. It grants no change; check UserIsAdmin for that.
+func (r *Context) UserCanViewAdmin() bool {
+	return principal.CanViewAdmin(r.User.GetGroups())
+}
+
 func (r *Context) UserIsPowerUser() bool {
 	return slices.Contains(r.User.GetGroups(), types.GroupPowerUser)
 }
 
 func (r *Context) UserIsPowerUserPlus() bool {
 	return slices.Contains(r.User.GetGroups(), types.GroupPowerUserPlus)
+}
+
+func (r *Context) UserIsRecovery() bool {
+	return principal.IsRecoverySession(r.User)
 }
 
 func (r *Context) UserIsAuthenticated() bool {

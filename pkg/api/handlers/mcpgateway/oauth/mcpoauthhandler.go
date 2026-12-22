@@ -49,6 +49,8 @@ type MCPOAuthHandlerFactory struct {
 	secretBindingAllowedLabel string
 	cimdDocumentURL           string
 	resolveOAuthClient        func(context.Context, kclient.Client, string) (v1.OAuthClient, error)
+	// preconfiguredOAuth stores the OAuth grants administrators preconfigure for the remote components of shared vMCPs.
+	preconfiguredOAuth *vmcpconfig.PreconfiguredOAuthStore
 }
 
 type mcpOAuthHandler struct {
@@ -70,10 +72,18 @@ type mcpOAuthHandler struct {
 	credentialContext string
 	redirectURL       string
 	localLogin        bool
+
+	// preconfiguredOAuth binds the authorization of a vMCP component's preconfigured OAuth to the administrator who
+	// started it and to the component's definition. It is nil for every other authorization.
+	preconfiguredOAuth *preconfiguredOAuthBinding
+	// delegatedSetup binds the authorization of a user's upstream account through an agent to the user who started it
+	// and to the page it returns to. It is nil for every other authorization.
+	delegatedSetup *delegatedSetupBinding
 }
 
-func NewMCPOAuthHandlerFactory(baseURL string, sessionManager *mcp.SessionManager, client kclient.Client, gatewayClient *client.Client, globalTokenStore mcp.GlobalTokenStore, secretBindingAllowedLabel string, forceDynamicClient bool) *MCPOAuthHandlerFactory {
+func NewMCPOAuthHandlerFactory(baseURL string, sessionManager *mcp.SessionManager, client kclient.Client, gatewayClient *client.Client, globalTokenStore mcp.GlobalTokenStore, secretBindingAllowedLabel string, forceDynamicClient bool, preconfiguredOAuth *vmcpconfig.PreconfiguredOAuthStore) *MCPOAuthHandlerFactory {
 	f := &MCPOAuthHandlerFactory{
+		preconfiguredOAuth:        preconfiguredOAuth,
 		baseURL:                   baseURL,
 		mcpSessionManager:         sessionManager,
 		client:                    client,
@@ -126,8 +136,13 @@ func (f *MCPOAuthHandlerFactory) checkForMCPAuth(req api.Context, mcpServer v1.M
 			var pending bool
 
 			for _, requirement := range request.Spec.UpstreamOAuth {
-				if _, _, err := f.validateUpstreamRequirement(req, connections, requirement); err != nil {
+				_, cfg, err := f.validateUpstreamRequirement(req, connections, requirement)
+				if err != nil {
 					return "", err
+				}
+				if cfg.OAuthGrant != nil {
+					// Captured before the vMCP preconfigured OAuth for the component, which the user now uses instead.
+					continue
 				}
 
 				completed, err := reconcileCapturedRequirement(req, request.Name, requirement)
@@ -238,6 +253,11 @@ func (f *MCPOAuthHandlerFactory) checkForMCPAuth(req api.Context, mcpServer v1.M
 		return "", nil
 	} else if mcpServerConfig.Runtime != types.RuntimeRemote {
 		// Not a remote or vMCP server, no OAuth required
+		return "", nil
+	} else if mcpServerConfig.OAuthGrant != nil {
+		// The vMCP preconfigures OAuth for this component, which the connection uses in place of the caller's own: the
+		// caller never authorizes it. One that no longer works is an administrator's to authorize again, and the
+		// gateway says so when the component is reached.
 		return "", nil
 	}
 
@@ -376,15 +396,21 @@ func (f *MCPOAuthHandlerFactory) downstreamOAuthClientName(req api.Context, oaut
 }
 
 func (f *MCPOAuthHandlerFactory) staticOAuthPending(ctx context.Context, mcpServer v1.MCPServer, oauthHandler *mcpOAuthHandler) (bool, error) {
-	if !mcp.RequiresStaticOAuth(mcpServer) {
+	remoteConfig := mcpServer.Spec.Manifest.RemoteConfig
+	if mcpServer.Spec.Manifest.Runtime != types.RuntimeRemote || remoteConfig == nil || !remoteConfig.StaticOAuthRequired {
 		return false, nil
 	}
 
-	conf, token, err := f.tokenStore.ForUserAndMCP(oauthHandler.userID, oauthHandler.mcpID, oauthHandler.mcpURL).GetTokenConfig(ctx)
+	conf, token, err := f.tokenStore.ForUserAndMCP(oauthHandler.userID, oauthHandler.mcpID, oauthHandler.mcpURL, oauthHandler.tunnelName).GetTokenConfig(ctx)
 	if err != nil {
 		return false, fmt.Errorf("failed to check stored OAuth token for MCP server %s: %w", mcpServer.Name, err)
 	}
-	return conf == nil || token == nil || token.AccessToken == "", nil
+	// The token this user's connection would send decides, not Status.UserHasAuthenticated. The status is synced by
+	// the server's controller, from its owner's token, and lags a token that is removed or stops being usable. A token
+	// that expired with no refresh token is not sent, and is removed when the connection is made
+	// (mcp.ExpiredWithoutRefreshToken), so it counts as none. Otherwise a server that accepts requests without a token
+	// would never ask the user to sign in again.
+	return conf == nil || token == nil || token.AccessToken == "" || mcp.ExpiredWithoutRefreshToken(token), nil
 }
 
 func (f *MCPOAuthHandlerFactory) staticOAuthURL(ctx context.Context, serverConfig mcp.ServerConfig, oauthHandler *mcpOAuthHandler) (string, error) {
@@ -509,6 +535,13 @@ func (m *mcpOAuthHandler) NewState(ctx context.Context, conf *oauth2.Config, res
 	// callback arrives via a separate HTTP endpoint (oauthCallback) which looks up
 	// the pending state from the DB directly.
 	ch := make(chan mcp.CallbackPayload)
+
+	if m.preconfiguredOAuth != nil {
+		return state, ch, m.gatewayClient.CreateMCPOAuthGrantPendingState(ctx, m.userID, m.mcpID, m.mcpURL, m.tunnelName, m.preconfiguredOAuth.initiatorUserID, m.preconfiguredOAuth.definitionHash, state, verifier, resourceURL, conf)
+	}
+	if m.delegatedSetup != nil {
+		return state, ch, m.gatewayClient.CreateMCPOAuthDelegatedSetupPendingState(ctx, m.userID, m.mcpID, m.mcpURL, m.tunnelName, m.delegatedSetup.initiatorUserID, m.delegatedSetup.returnPath, state, verifier, resourceURL, conf)
+	}
 	return state, ch, m.stateMgr.store(ctx, m.userID, m.initiatorUserID, m.mcpID, m.mcpURL, m.tunnelName, m.oauthAuthRequestID, m.catalogEntryName, state, verifier, resourceURL, conf, m.upstreamChallenge)
 }
 
@@ -575,5 +608,5 @@ func (f *MCPOAuthHandlerFactory) prepareUpstreamOAuth(req api.Context, mcpServer
 		return nil, mcp.ClientOption{}, err
 	}
 
-	return oauthHandler, f.oauthCheckClientOption(oauthClientName, f.tokenStore.ForUserAndMCP(userID, mcpID, mcpServerConfig.URL), oauthHandler), nil
+	return oauthHandler, f.oauthCheckClientOption(oauthClientName, f.tokenStore.ForUserAndMCP(userID, mcpID, mcpServerConfig.URL, mcpServerConfig.TunnelName), oauthHandler), nil
 }

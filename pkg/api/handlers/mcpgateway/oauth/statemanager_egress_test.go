@@ -70,7 +70,7 @@ func TestStateManagerCreateTokenEnforcesRemoteNetworkPolicy(t *testing.T) {
 }
 
 func TestMCPOAuthHandlerFactoryExchangesOnRedirectRefusingClient(t *testing.T) {
-	factory := NewMCPOAuthHandlerFactory("https://obot.example.com", nil, nil, nil, nil, "", false)
+	factory := NewMCPOAuthHandlerFactory("https://obot.example.com", nil, nil, nil, nil, "", false, nil)
 
 	if factory.stateMgr.tokenClient == nil {
 		t.Fatal("missing token exchange client resolver")

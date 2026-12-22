@@ -5,9 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +18,7 @@ import (
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/accesscontrolrule"
 	"github.com/obot-platform/obot/pkg/api"
+	"github.com/obot-platform/obot/pkg/api/operations"
 	gateway "github.com/obot-platform/obot/pkg/gateway/client"
 	gatewaytypes "github.com/obot-platform/obot/pkg/gateway/types"
 	"github.com/obot-platform/obot/pkg/mcp"
@@ -27,10 +28,6 @@ import (
 	"github.com/obot-platform/obot/pkg/wait"
 	"gorm.io/gorm"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
-)
-
-var (
-	envVarRegex = regexp.MustCompile(`\${([^}]+)}`)
 )
 
 // MCPOAuthChecker will check the OAuth status for an MCP server. This interface breaks an import cycle.
@@ -65,6 +62,15 @@ type vmcpComponentOAuthTarget struct {
 	serverName  string
 	connectID   string
 	url         string
+	// tunnelName is the route the component is reached through, empty for a direct connection. The user's token for it
+	// counts only if obtained through this route.
+	tunnelName string
+	// preconfigured reports that the vMCP preconfigures OAuth for the component, which the user's connection uses in
+	// place of the user's own token for it (mcp.ServerConfig.OAuthGrant).
+	preconfigured bool
+	// requiresTunnel reports a remote component that requires a tunnel it does not have. It has no URL because its
+	// config is refused, but it can still hold a token saved before it required the tunnel.
+	requiresTunnel bool
 }
 
 type urlTemplateConfigurationError struct {
@@ -168,7 +174,7 @@ func (m *MCPHandler) ListEntriesFromAllSources(req api.Context) error {
 	}
 
 	// Allow admins/auditors to bypass ACR filtering with ?all=true
-	if (req.UserIsAdmin() || req.UserIsAuditor()) && req.URL.Query().Get("all") == "true" {
+	if req.UserCanViewAdmin() && req.URL.Query().Get("all") == "true" {
 		entries := make([]types.MCPServerCatalogEntry, 0, len(list.Items))
 		for _, entry := range list.Items {
 			entries = append(entries, convertEntry(entry))
@@ -179,16 +185,7 @@ func (m *MCPHandler) ListEntriesFromAllSources(req api.Context) error {
 	// Apply ACR filtering for regular users and for admins without ?all=true
 	entries := make([]types.MCPServerCatalogEntry, 0, len(list.Items))
 	for _, entry := range list.Items {
-		var (
-			err       error
-			hasAccess bool
-		)
-
-		if entry.Spec.MCPCatalogName != "" {
-			hasAccess, err = m.acrHelper.UserHasAccessToMCPServerCatalogEntryInCatalog(req.User, entry.Name, entry.Spec.MCPCatalogName)
-		} else if entry.Spec.PowerUserWorkspaceID != "" {
-			hasAccess, err = m.acrHelper.UserHasAccessToMCPServerCatalogEntryInWorkspace(req.Context(), req.User, entry.Name, entry.Spec.PowerUserWorkspaceID)
-		}
+		hasAccess, err := operations.CanReadCatalogEntry(req.Context(), req.User, &entry, m.acrHelper)
 		if err != nil {
 			return err
 		}
@@ -196,7 +193,7 @@ func (m *MCPHandler) ListEntriesFromAllSources(req api.Context) error {
 		if hasAccess {
 			// Hide entries that require OAuth credentials that haven't been configured (non-admins only).
 			// Workspace owners can always see their own entries (they need to configure the OAuth credentials).
-			if !req.UserIsAdmin() && entryRequiresStaticOAuthCreds(entry) {
+			if !req.UserIsAdmin() && operations.CatalogEntryRequiresStaticOAuthCredentials(entry) {
 				// Check if this is a workspace entry owned by the current user
 				if entry.Spec.PowerUserWorkspaceID != system.GetPowerUserWorkspaceID(req.User.GetUID()) {
 					// Either the entry is not in a workspace, or it's in a workspace not owned by the user. Omit it.
@@ -216,8 +213,8 @@ func ConvertMCPServerCatalogEntry(entry v1.MCPServerCatalogEntry) types.MCPServe
 
 func ConvertMCPServerCatalogEntryWithWorkspace(entry v1.MCPServerCatalogEntry, powerUserWorkspaceID, powerUserID string) types.MCPServerCatalogEntry {
 	// Add extracted env vars directly to the entry
-	addExtractedEnvVarsToCatalogEntry(&entry)
-	entry.Spec.Manifest.OpenAPIConfig = withoutOpenAPISchema(entry.Spec.Manifest.OpenAPIConfig)
+	operations.AddExtractedEnvVarsToCatalogEntryManifest(&entry.Spec.Manifest)
+	entry.Spec.Manifest.OpenAPIConfig = operations.WithoutOpenAPISchema(entry.Spec.Manifest.OpenAPIConfig)
 
 	return types.MCPServerCatalogEntry{
 		Metadata:                  MetadataFrom(&entry),
@@ -300,7 +297,7 @@ func (m *MCPHandler) ListServer(req api.Context) error {
 	items := make([]types.MCPServer, 0, len(servers.Items))
 
 	// Allow admins/auditors to bypass ACR filtering with ?all=true
-	bypassACRCheck := (req.UserIsAdmin() || req.UserIsAuditor()) && req.URL.Query().Get("all") == "true"
+	bypassACRCheck := req.UserCanViewAdmin() && req.URL.Query().Get("all") == "true"
 
 	for _, server := range servers.Items {
 		if server.Spec.Template || server.Spec.CompositeName != "" {
@@ -450,73 +447,6 @@ func (m *MCPHandler) LaunchServer(req api.Context) error {
 	}
 
 	return nil
-}
-
-func (m *MCPHandler) CheckOAuth(req api.Context) error {
-	catalogID := req.PathValue("catalog_id")
-	workspaceID := req.PathValue("workspace_id")
-
-	server, serverConfig, err := m.mcpSessionManager.ServerForAction(req.Context(), mcpActionID(req), req.User)
-	if err != nil {
-		return err
-	}
-
-	// For servers that are in catalogs, this checks to make sure that a catalogID was provided and that it matches.
-	// For servers that are in workspaces, this checks to make sure that a workspaceID was provided and that it matches.
-	// For servers that are not in catalogs or workspaces, this checks to make sure that no catalogID or workspaceID was provided.
-	if server.Spec.MCPCatalogID != catalogID || server.Spec.PowerUserWorkspaceID != workspaceID {
-		return types.NewErrNotFound("MCP server not found")
-	}
-
-	needsOAuth, err := m.serverNeedsOAuth(req.Context(), &server, serverConfig)
-	if err != nil {
-		return err
-	}
-	if !needsOAuth && server.Spec.Manifest.Runtime == types.RuntimeVMCP {
-		componentServers, err := m.aggregateComponentServersForAction(req, server, serverConfig)
-		if err != nil {
-			return err
-		}
-		for i := range componentServers {
-			component := &componentServers[i]
-			if component.Spec.Manifest.Runtime != types.RuntimeRemote {
-				continue
-			}
-			_, componentConfig, err := m.mcpSessionManager.ServerForAction(req.Context(), serverConfig.Components[i].ConnectID(), req.User)
-			if err != nil {
-				return fmt.Errorf("failed to load vMCP component server %s: %w", component.Name, err)
-			}
-			needsOAuth, err = m.serverNeedsOAuth(req.Context(), component, componentConfig)
-			if err != nil {
-				return err
-			}
-			if needsOAuth {
-				break
-			}
-		}
-	}
-	if needsOAuth {
-		req.WriteHeader(http.StatusPreconditionFailed)
-	}
-
-	return nil
-}
-
-func (m *MCPHandler) serverNeedsOAuth(ctx context.Context, server *v1.MCPServer, serverConfig mcp.ServerConfig) (bool, error) {
-	if mcp.RequiresStaticOAuth(*server) {
-		return true, nil
-	}
-	if serverConfig.Runtime != types.RuntimeRemote {
-		return false, nil
-	}
-
-	if err := m.mcpSessionManager.PingServer(ctx, serverConfig); err != nil {
-		if _, ok := errors.AsType[*mmmcp.AuthorizationError](err); ok {
-			return true, nil
-		}
-		return false, fmt.Errorf("failed to ping MCP server %s: %w", server.Name, err)
-	}
-	return false, nil
 }
 
 func (m *MCPHandler) GetOAuthURL(req api.Context) error {
@@ -752,6 +682,32 @@ func validateServerScope(req api.Context, server v1.MCPServer) error {
 	return nil
 }
 
+// storedServerForInspection resolves the existing deployment without creating or refreshing a connection.
+func storedServerForInspection(req api.Context) (v1.MCPServer, error) {
+	id := req.PathValue("mcp_server_id")
+	if system.IsMCPServerInstanceID(id) {
+		var instance v1.MCPServerInstance
+		if err := req.Get(&instance, id); err != nil {
+			return v1.MCPServer{}, err
+		}
+		id = instance.Spec.MCPServerName
+	}
+
+	var server v1.MCPServer
+	err := req.Get(&server, id)
+	return server, err
+}
+
+func (m *MCPHandler) launchConfigForInspection(req api.Context) (mcp.ServerConfig, error) {
+	// The route can name a connection, which ServerForAction checks for ownership.
+	resolved, config, err := m.mcpSessionManager.ServerForAction(req.Context(), req.PathValue("mcp_server_id"), req.User)
+	if err != nil {
+		return mcp.ServerConfig{}, err
+	}
+	config.UserID = resolved.Spec.UserID
+	return config, nil
+}
+
 // mcpActionID lets MCPServer and vMCP routes share action handlers without sharing authorization.
 func mcpActionID(req api.Context) string {
 	return cmp.Or(req.PathValue("vmcp_id"), req.PathValue("mcp_server_id"))
@@ -867,23 +823,6 @@ func toolsForServer(ctx context.Context, mcpSessionManager *mcp.SessionManager, 
 	return mcp.ConvertTools(gTools, server.Spec.UnsupportedTools)
 }
 
-func extractEnvVars(text string) []string {
-	if text == "" {
-		return nil
-	}
-
-	matches := envVarRegex.FindAllStringSubmatch(text, -1)
-
-	vars := make([]string, 0, len(matches))
-	for _, match := range matches {
-		if len(match) > 1 {
-			vars = append(vars, match[1])
-		}
-	}
-
-	return vars
-}
-
 // addExtractedEnvVars extracts and adds environment variables to the server definition
 func addExtractedEnvVars(server *v1.MCPServer) {
 	// Keep track of existing env vars in the spec to avoid duplicates
@@ -920,7 +859,7 @@ func addExtractedEnvVars(server *v1.MCPServer) {
 	}
 
 	for _, v := range toExtract {
-		for _, env := range extractEnvVars(v) {
+		for _, env := range operations.ExtractEnvVars(v) {
 			if _, exists := existing[env]; !exists {
 				server.Spec.Manifest.Config = append(server.Spec.Manifest.Config, types.MCPConfig{
 					Name:        env,
@@ -930,76 +869,6 @@ func addExtractedEnvVars(server *v1.MCPServer) {
 					Required:    true,
 					Usage:       types.Env,
 				})
-			}
-		}
-	}
-}
-
-// addExtractedEnvVarsToCatalogEntry extracts and adds environment variables to the catalog entry manifest
-func addExtractedEnvVarsToCatalogEntry(entry *v1.MCPServerCatalogEntry) {
-	addExtractedEnvVarsToCatalogEntryManifest(&entry.Spec.Manifest)
-}
-
-func addExtractedEnvVarsToCatalogEntryManifest(manifest *types.MCPServerCatalogEntryManifest) {
-	if manifest == nil {
-		return
-	}
-	// Keep track of existing env vars in the manifest to avoid duplicates
-	existing := make(map[string]struct{})
-	for _, env := range manifest.Config {
-		existing[env.Key] = struct{}{}
-	}
-
-	// Extract variables based on runtime type
-	var toExtract []string
-
-	switch manifest.Runtime {
-	case types.RuntimeUVX:
-		if manifest.UVXConfig != nil {
-			toExtract = append(toExtract, manifest.UVXConfig.Command)
-			if len(manifest.UVXConfig.Args) > 0 {
-				toExtract = append(toExtract, manifest.UVXConfig.Args...)
-			}
-		}
-	case types.RuntimeNPX:
-		if manifest.NPXConfig != nil && len(manifest.NPXConfig.Args) > 0 {
-			toExtract = append(toExtract, manifest.NPXConfig.Args...)
-		}
-	case types.RuntimeContainerized:
-		if manifest.ContainerizedConfig != nil {
-			toExtract = append(toExtract, manifest.ContainerizedConfig.Command)
-			if len(manifest.ContainerizedConfig.Args) > 0 {
-				toExtract = append(toExtract, manifest.ContainerizedConfig.Args...)
-			}
-		}
-	case types.RuntimeRemote:
-		if manifest.RemoteConfig != nil {
-			toExtract = append(toExtract, manifest.RemoteConfig.URLTemplate)
-		}
-	}
-
-	for _, v := range toExtract {
-		for _, env := range extractEnvVars(v) {
-			if _, exists := existing[env]; !exists {
-				if manifest.Runtime != types.RuntimeRemote {
-					manifest.Config = append(manifest.Config, types.MCPConfig{
-						Name:        env,
-						Key:         env,
-						Description: "Automatically detected variable",
-						Sensitive:   true,
-						Required:    true,
-						Usage:       types.Env,
-					})
-				} else if manifest.RemoteConfig != nil {
-					manifest.Config = append(manifest.Config, types.MCPConfig{
-						Name:        env,
-						Key:         env,
-						Description: "Automatically detected variable",
-						Sensitive:   false,
-						Required:    true,
-						Usage:       types.Header,
-					})
-				}
 			}
 		}
 	}
@@ -1051,7 +920,7 @@ func ConvertMCPServer(server v1.MCPServer, credEnv map[string]string) types.MCPS
 		})
 	}
 
-	server.Spec.Manifest.OpenAPIConfig = withoutOpenAPISchema(server.Spec.Manifest.OpenAPIConfig)
+	server.Spec.Manifest.OpenAPIConfig = operations.WithoutOpenAPISchema(server.Spec.Manifest.OpenAPIConfig)
 
 	converted := types.MCPServer{
 		Metadata:                    MetadataFrom(&server),
@@ -1131,7 +1000,7 @@ func (m *MCPHandler) ListServersFromAllSources(req api.Context) error {
 	var allowedServers []v1.MCPServer
 
 	// Allow admins/auditors to bypass ACR filtering with ?all=true
-	if (req.UserIsAdmin() || req.UserIsAuditor()) && req.URL.Query().Get("all") == "true" {
+	if req.UserCanViewAdmin() && req.URL.Query().Get("all") == "true" {
 		allowedServers = list.Items
 	} else {
 		// Apply ACR filtering for regular users and for admins without ?all=true
@@ -1277,7 +1146,7 @@ func (m *MCPHandler) ClearOAuthCredentials(req api.Context) error {
 				}
 				componentFound = true
 			}
-			if target.url == "" {
+			if target.url == "" && !target.requiresTunnel {
 				continue
 			}
 
@@ -1417,10 +1286,12 @@ func (m *MCPHandler) GetVMCPOAuthStatus(req api.Context) error {
 
 	status := vmcpOAuthStatus{AuthenticatedComponents: []string{}}
 	for _, target := range targets {
-		if target.url == "" {
+		// A user's own token for a component the vMCP preconfigures OAuth for is not used, so the component is not one
+		// the user has authenticated, or can reauthenticate.
+		if target.url == "" || target.preconfigured {
 			continue
 		}
-		if _, err := req.GatewayClient.GetMCPOAuthToken(req.Context(), req.User.GetUID(), target.connectID, target.url); err != nil {
+		if _, err := req.GatewayClient.GetMCPOAuthToken(req.Context(), req.User.GetUID(), target.connectID, target.url, target.tunnelName); err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				continue
 			}
@@ -1457,7 +1328,10 @@ func (m *MCPHandler) vmcpComponentOAuthTargets(req api.Context, vmcpID, catalogI
 			serverName:  component.Name,
 			connectID:   serverConfig.Components[i].ConnectID(),
 		}
-		if component.Spec.Manifest.Runtime == types.RuntimeRemote && component.Spec.Manifest.RemoteConfig != nil {
+		// A component that requires a tunnel it does not have is refused a config, so it is listed without a URL rather
+		// than failing the other components' targets.
+		target.requiresTunnel = component.Spec.Manifest.RemoteConfig.ValidateRequiredTunnel() != nil
+		if component.Spec.Manifest.Runtime == types.RuntimeRemote && component.Spec.Manifest.RemoteConfig != nil && !target.requiresTunnel {
 			componentServer, componentConfig, err := m.mcpSessionManager.ServerForAction(req.Context(), target.connectID, req.User)
 			if err != nil {
 				return nil, fmt.Errorf("failed to get config for vMCP component server %s: %w", component.Name, err)
@@ -1465,6 +1339,8 @@ func (m *MCPHandler) vmcpComponentOAuthTargets(req api.Context, vmcpID, catalogI
 			if componentConfig.Runtime == types.RuntimeRemote {
 				target.serverName = componentServer.Name
 				target.url = cmp.Or(componentConfig.URL, component.Spec.Manifest.RemoteConfig.URL)
+				target.tunnelName = componentConfig.TunnelName
+				target.preconfigured = componentConfig.OAuthGrant != nil
 			}
 		}
 		targets = append(targets, target)
@@ -1474,7 +1350,7 @@ func (m *MCPHandler) vmcpComponentOAuthTargets(req api.Context, vmcpID, catalogI
 }
 
 func (m *MCPHandler) GetServerDetails(req api.Context) error {
-	server, serverConfig, err := m.mcpSessionManager.ServerForAction(req.Context(), req.PathValue("mcp_server_id"), req.User)
+	server, err := storedServerForInspection(req)
 	if err != nil {
 		return err
 	}
@@ -1487,11 +1363,11 @@ func (m *MCPHandler) GetServerDetails(req api.Context) error {
 		return err
 	}
 
-	if server.Spec.Manifest.Runtime == types.RuntimeRemote || server.Spec.Manifest.Runtime == types.RuntimeVMCP {
-		return types.NewErrBadRequest("MCP server %s has runtime %s, which does not support details retrieval", server.Name, server.Spec.Manifest.Runtime)
+	if runtime := server.Spec.Manifest.Runtime; mcp.DeploysNothing(runtime) {
+		return types.NewErrBadRequest("MCP server %s has runtime %s, which does not support details retrieval", server.Name, runtime)
 	}
 
-	if !req.UserIsAdmin() && !req.UserIsAuditor() {
+	if !req.UserCanViewAdmin() {
 		workspaceID := req.PathValue("workspace_id")
 		if workspaceID == "" {
 			return types.NewErrNotFound("MCP server %s not found", server.Name)
@@ -1514,11 +1390,20 @@ func (m *MCPHandler) GetServerDetails(req api.Context) error {
 		}
 	}
 
-	// Use the user ID from the server rather than from the request.
-	serverConfig.UserID = server.Spec.UserID
-
-	details, err := m.mcpSessionManager.GetServerDetails(req.Context(), serverConfig)
+	var details types.MCPServerDetails
+	if !req.UserIsAdmin() && !server.Spec.IsOwnedBy(req.User.GetUID()) {
+		details, err = m.mcpSessionManager.GetRunningServerDetails(req.Context(), server.Name)
+	} else {
+		config, configErr := m.launchConfigForInspection(req)
+		if configErr != nil {
+			return configErr
+		}
+		details, err = m.mcpSessionManager.GetOrStartServerDetails(req.Context(), config)
+	}
 	if err != nil {
+		if errors.Is(err, mcp.ErrServerNotRunning) {
+			return types.NewErrHTTP(http.StatusConflict, "MCP server is not running")
+		}
 		if nse, ok := errors.AsType[*mcp.ErrNotSupportedByBackend](err); ok {
 			return types.NewErrNotFound(nse.Error())
 		}
@@ -1538,8 +1423,8 @@ func (m *MCPHandler) RestartServerDeployment(req api.Context) error {
 		return err
 	}
 
-	if server.Spec.Manifest.Runtime == types.RuntimeRemote || server.Spec.Manifest.Runtime == types.RuntimeVMCP {
-		return types.NewErrBadRequest("MCP server %s has runtime %s, which does not support restart", server.Name, server.Spec.Manifest.Runtime)
+	if runtime := server.Spec.Manifest.Runtime; mcp.DeploysNothing(runtime) {
+		return types.NewErrBadRequest("MCP server %s has runtime %s, which does not support restart", server.Name, runtime)
 	}
 
 	if !req.UserIsAdmin() {
@@ -1880,7 +1765,7 @@ func (m *MCPHandler) ListServersNeedingK8sUpdateAcrossWorkspaces(req api.Context
 }
 
 func (m *MCPHandler) StreamServerLogs(req api.Context) error {
-	server, serverConfig, err := m.mcpSessionManager.ServerForAction(req.Context(), req.PathValue("mcp_server_id"), req.User)
+	server, err := storedServerForInspection(req)
 	if err != nil {
 		return err
 	}
@@ -1889,14 +1774,14 @@ func (m *MCPHandler) StreamServerLogs(req api.Context) error {
 		return err
 	}
 
-	if serverConfig.Runtime == types.RuntimeRemote || serverConfig.Runtime == types.RuntimeVMCP {
-		return types.NewErrBadRequest("MCP server %s has runtime %s, which does not support log retrieval", server.Name, serverConfig.Runtime)
+	if runtime := server.Spec.Manifest.Runtime; mcp.DeploysNothing(runtime) {
+		return types.NewErrBadRequest("MCP server %s has runtime %s, which does not support log retrieval", server.Name, runtime)
 	}
 
 	// If this is a single-user MCP server that belongs to the user, then let them access the logs.
 	if !server.Spec.IsOwnedBy(req.User.GetUID()) || !server.Spec.IsSingleUser() {
 		// If the user doesn't own the server and is not an admin or auditor, check if they have access to the workspace.
-		if !req.UserIsAdmin() && !req.UserIsAuditor() {
+		if !req.UserCanViewAdmin() {
 			workspaceID := req.PathValue("workspace_id")
 			if workspaceID == "" {
 				return types.NewErrNotFound("MCP server %s not found", server.Name)
@@ -1920,11 +1805,20 @@ func (m *MCPHandler) StreamServerLogs(req api.Context) error {
 		}
 	}
 
-	// Use the user ID from the server rather than from the request.
-	serverConfig.UserID = server.Spec.UserID
-
-	logs, err := m.mcpSessionManager.StreamServerLogs(req.Context(), serverConfig)
+	var logs io.ReadCloser
+	if !req.UserIsAdmin() && !server.Spec.IsOwnedBy(req.User.GetUID()) {
+		logs, err = m.mcpSessionManager.StreamRunningServerLogs(req.Context(), server.Name)
+	} else {
+		config, configErr := m.launchConfigForInspection(req)
+		if configErr != nil {
+			return configErr
+		}
+		logs, err = m.mcpSessionManager.StartServerIfNeededAndStreamLogs(req.Context(), config)
+	}
 	if err != nil {
+		if errors.Is(err, mcp.ErrServerNotRunning) {
+			return types.NewErrHTTP(http.StatusConflict, "MCP server is not running")
+		}
 		if nse, ok := errors.AsType[*mcp.ErrNotSupportedByBackend](err); ok {
 			return types.NewErrNotFound(nse.Error())
 		}

@@ -151,7 +151,7 @@ func TestOpenAPIDeploymentReadiness(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 
-			err := ensureServerReady(ctx, wrapper.URL, config)
+			_, err := ensureServerReady(ctx, wrapper.URL, config)
 			if test.status == http.StatusOK {
 				require.NoError(t, err)
 			} else {
@@ -412,7 +412,10 @@ func TestOpenAPISharedHeadersAreRequestScoped(t *testing.T) {
 			want:   "Bearer second-key",
 		},
 	} {
-		client, err := manager.HTTPClientForServer(test.config, HTTPClientOptions{})
+		config := test.config
+		// A hosted server's endpoint, as the Docker backend marks it.
+		config.Internal = true
+		client, err := manager.HTTPClientForServer(config, HTTPClientOptions{})
 		require.NoError(t, err)
 		wg.Go(func() {
 			for range 10 {
@@ -653,10 +656,10 @@ func TestOpenAPILifecyclePreservesRuntime(t *testing.T) {
 			case "restart":
 				err = manager.RestartServerDeployment(t.Context(), config)
 			case "details":
-				_, err = manager.GetServerDetails(t.Context(), config)
+				_, err = manager.GetOrStartServerDetails(t.Context(), config)
 			case "logs":
 				var logs io.ReadCloser
-				logs, err = manager.StreamServerLogs(t.Context(), config)
+				logs, err = manager.StartServerIfNeededAndStreamLogs(t.Context(), config)
 				if logs != nil {
 					require.NoError(t, logs.Close())
 				}
@@ -726,10 +729,10 @@ func TestOpenAPIDestinationPolicyAtDeployment(t *testing.T) {
 					case "restart":
 						err = manager.RestartServerDeployment(t.Context(), config)
 					case "details":
-						_, err = manager.GetServerDetails(t.Context(), config)
+						_, err = manager.GetOrStartServerDetails(t.Context(), config)
 					case "logs":
 						var logs io.ReadCloser
-						logs, err = manager.StreamServerLogs(t.Context(), config)
+						logs, err = manager.StartServerIfNeededAndStreamLogs(t.Context(), config)
 						if logs != nil {
 							require.NoError(t, logs.Close())
 						}

@@ -31,7 +31,7 @@ func TestTokenStoreRefreshTokenConfigRejectsGrantAfterCatalogCredentialChange(t 
 		Secrets: map[string]string{"CLIENT_ID": "client-1", "CLIENT_SECRET": "secret-1", "MCP_URL": mcpURL, "GENERATION": "generation-1"},
 	}))
 	oldConfig := &oauth2.Config{ClientID: "client-1", ClientSecret: "secret-1"}
-	require.NoError(t, client.ReplaceMCPOAuthTokenWithCatalogCredentialGenerationFence(t.Context(), "user-1", mcpID, mcpURL, "", entryName, "generation-1", oldConfig,
+	require.NoError(t, client.ReplaceMCPOAuthTokenWithCatalogCredentialGenerationFence(t.Context(), "user-1", mcpID, mcpURL, "", "", entryName, "generation-1", oldConfig,
 		&oauth2.Token{AccessToken: "old-access", RefreshToken: "refresh-1", Expiry: time.Now().Add(-time.Minute)}))
 
 	store := &tokenStore{gatewayClient: client, userID: "user-1", mcpID: mcpID, mcpURL: mcpURL}
@@ -53,6 +53,6 @@ func TestTokenStoreRefreshTokenConfigRejectsGrantAfterCatalogCredentialChange(t 
 
 	err = store.RefreshTokenConfig(t.Context(), config, previous, &oauth2.Token{AccessToken: "refreshed-access", RefreshToken: "refresh-1"})
 	require.ErrorIs(t, err, gateway.ErrMCPOAuthCatalogCredentialChanged)
-	_, err = client.GetMCPOAuthToken(t.Context(), "user-1", mcpID, mcpURL)
+	_, err = client.GetMCPOAuthToken(t.Context(), "user-1", mcpID, mcpURL, "")
 	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
 }

@@ -28,7 +28,7 @@ func countStaticOAuthDeleteTestRows(t *testing.T, c *Client, model any, query st
 
 func seedDynamicStaticOAuthDeleteTestGrant(t *testing.T, c *Client) {
 	t.Helper()
-	require.NoError(t, c.ReplaceMCPOAuthToken(t.Context(), "dynamic-user", staticOAuthCommitInstance, staticOAuthTestURL, "", &oauth2.Config{}, &oauth2.Token{AccessToken: "dynamic-token"}))
+	require.NoError(t, c.ReplaceMCPOAuthToken(t.Context(), "dynamic-user", staticOAuthCommitInstance, staticOAuthTestURL, "", "", &oauth2.Config{}, &oauth2.Token{AccessToken: "dynamic-token"}))
 }
 
 func TestDeleteMCPStaticOAuthCredentialRevokesOnlyOwnedState(t *testing.T) {
@@ -58,7 +58,7 @@ func TestDeleteMCPStaticOAuthCredentialRevokesOnlyOwnedState(t *testing.T) {
 			require.Zero(t, countStaticOAuthDeleteTestRows(t, c, &gwtypes.Credential{}, "context = ?", staticOAuthTestCredentialContext))
 			require.Zero(t, countStaticOAuthDeleteTestRows(t, c, &gwtypes.MCPOAuthToken{}, "catalog_entry_name = ?", leaseTestEntry))
 			require.Zero(t, countStaticOAuthDeleteTestRows(t, c, &gwtypes.MCPOAuthPendingState{}, "mcp_id = ? AND static_o_auth_test = ?", leaseTestEntry, true))
-			_, err = c.GetMCPOAuthToken(t.Context(), "dynamic-user", staticOAuthCommitInstance, staticOAuthTestURL)
+			_, err = c.GetMCPOAuthToken(t.Context(), "dynamic-user", staticOAuthCommitInstance, staticOAuthTestURL, "")
 			require.NoError(t, err, "the user's own dynamic grant must survive static cleanup")
 			require.Contains(t, triggered, staticOAuthCommitInstance)
 		})

@@ -189,7 +189,7 @@ func TestStorageBackedRefreshOnExchangeClientEnforcesNetworkPolicy(t *testing.T)
 func TestGlobalTokenStoreCarriesRefreshClientToEveryTokenStore(t *testing.T) {
 	refreshClient := NewOAuthExchangeClient(allowAllRemoteMCP)
 
-	storage := NewGlobalTokenStore(nil, WithTokenRefreshHTTPClient(refreshClient)).ForUserAndMCP("user", "mcp", "https://mcp.example/mcp")
+	storage := NewGlobalTokenStore(nil, WithTokenRefreshHTTPClient(refreshClient)).ForUserAndMCP("user", "mcp", "https://mcp.example/mcp", "")
 
 	tokenStorage, ok := storage.(*tokenStore)
 	require.True(t, ok, "ForUserAndMCP returned %T, want *tokenStore", storage)
@@ -206,8 +206,8 @@ func TestGlobalTokenStoreRefreshRunsOnConfiguredClient(t *testing.T) {
 	)
 	endpoint, target := newRedirectingTokenEndpoint(t)
 	client := newCatalogTokenStoreTestClient(t, entryName, mcpID, false)
-	require.NoError(t, client.ReplaceMCPOAuthToken(t.Context(), "user-1", mcpID, mcpURL, "", exchangeTestConfig(endpoint.URL), expiredTestToken()))
-	store := NewGlobalTokenStore(client, WithTokenRefreshHTTPClient(NewOAuthExchangeClient(allowAllRemoteMCP))).ForUserAndMCP("user-1", mcpID, mcpURL)
+	require.NoError(t, client.ReplaceMCPOAuthToken(t.Context(), "user-1", mcpID, mcpURL, "", "", exchangeTestConfig(endpoint.URL), expiredTestToken()))
+	store := NewGlobalTokenStore(client, WithTokenRefreshHTTPClient(NewOAuthExchangeClient(allowAllRemoteMCP))).ForUserAndMCP("user-1", mcpID, mcpURL, "")
 
 	source, err := store.TokenSource(t.Context())
 	require.NoError(t, err)

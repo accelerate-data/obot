@@ -104,7 +104,7 @@ func fenceClaimConfig(provider *httptest.Server, clientID, clientSecret string) 
 func requireFenceClaimCallbackRejected(t *testing.T, client *gateway.Client, err error, state string) {
 	t.Helper()
 	require.ErrorIs(t, err, gateway.ErrMCPOAuthCatalogCredentialChanged)
-	_, err = client.GetMCPOAuthToken(t.Context(), "user-1", fenceClaimMCPID, fenceClaimMCPURL)
+	_, err = client.GetMCPOAuthToken(t.Context(), "user-1", fenceClaimMCPID, fenceClaimMCPURL, "")
 	require.ErrorIs(t, err, gorm.ErrRecordNotFound, "a fenced callback must not store a grant")
 	_, err = client.GetMCPOAuthPendingState(t.Context(), state)
 	require.ErrorIs(t, err, gorm.ErrRecordNotFound, "a fenced callback must not leave a replayable state")
@@ -158,7 +158,7 @@ func TestStateManagerFencesCallbackWriteAfterProviderExchange(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			stored, err := client.GetMCPOAuthToken(t.Context(), "user-1", fenceClaimMCPID, fenceClaimMCPURL)
+			stored, err := client.GetMCPOAuthToken(t.Context(), "user-1", fenceClaimMCPID, fenceClaimMCPURL, "")
 			require.NoError(t, err)
 			require.Equal(t, "provider-access", stored.AccessToken)
 			require.Equal(t, fenceClaimEntryName, stored.CatalogEntryName)
@@ -188,7 +188,7 @@ func TestStateManagerPreservesLegacyDynamicPendingState(t *testing.T) {
 
 	_, _, err := manager.createToken(t.Context(), "legacy-dynamic", "code-1", "", "")
 	require.NoError(t, err)
-	stored, err := client.GetMCPOAuthToken(t.Context(), "user-1", fenceClaimMCPID, fenceClaimMCPURL)
+	stored, err := client.GetMCPOAuthToken(t.Context(), "user-1", fenceClaimMCPID, fenceClaimMCPURL, "")
 	require.NoError(t, err)
 	require.Equal(t, "dynamic-access", stored.AccessToken)
 	require.Empty(t, stored.CatalogEntryName)
@@ -230,7 +230,7 @@ func TestStateManagerPersistsDirectDynamicAndCIMDCallbacks(t *testing.T) {
 
 			_, _, err := manager.createToken(t.Context(), state, "code-1", "", "")
 			require.NoError(t, err)
-			stored, err := client.GetMCPOAuthToken(t.Context(), "user-1", mcpID, mcpURL)
+			stored, err := client.GetMCPOAuthToken(t.Context(), "user-1", mcpID, mcpURL, "")
 			require.NoError(t, err)
 			require.Equal(t, "direct-access", stored.AccessToken)
 			require.Empty(t, stored.CatalogEntryName)

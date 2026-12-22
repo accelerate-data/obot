@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	gatewaydb "github.com/obot-platform/obot/pkg/gateway/db"
 	gatewaytypes "github.com/obot-platform/obot/pkg/gateway/types"
 	"github.com/obot-platform/obot/pkg/mcp"
+	"github.com/obot-platform/obot/pkg/principal/principaltest"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	storagescheme "github.com/obot-platform/obot/pkg/storage/scheme"
 	storageServices "github.com/obot-platform/obot/pkg/storage/services"
@@ -28,6 +30,7 @@ import (
 	"gorm.io/gorm"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	kuser "k8s.io/apiserver/pkg/authentication/user"
@@ -55,7 +58,7 @@ type vmcpActionInitialEventsClient struct {
 func TestLaunchServerVMCPUsesDeclaredComponentsOnly(t *testing.T) {
 	const (
 		vmcpID      = "vmcp1launch"
-		userID      = "user-launch"
+		userID      = "2001"
 		componentID = "component-a"
 	)
 	vmcp, instance, component, unrelated := vmcpActionObjects(vmcpID, userID, componentID, false)
@@ -72,32 +75,10 @@ func TestLaunchServerVMCPUsesDeclaredComponentsOnly(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestCheckOAuthVMCPChecksDeclaredRemoteComponents(t *testing.T) {
-	const (
-		vmcpID      = "vmcp1oauth"
-		userID      = "user-oauth"
-		componentID = "component-a"
-	)
-	vmcp, instance, component, unrelated := vmcpActionObjects(vmcpID, userID, componentID, true)
-	manager, storage, _ := newVMCPActionSessionManager(t, vmcp, instance, component, unrelated)
-
-	req := httptest.NewRequest(http.MethodPost, "/api/vmcps/"+vmcpID+"/check-oauth", nil)
-	req.SetPathValue("vmcp_id", vmcpID)
-	recorder := httptest.NewRecorder()
-	err := (&MCPHandler{mcpSessionManager: manager}).CheckOAuth(api.Context{
-		ResponseWriter: recorder,
-		Request:        req,
-		Storage:        storage,
-		User:           testUser(userID),
-	})
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusPreconditionFailed, recorder.Code)
-}
-
 func TestGetOAuthURLVMCPResolvesAggregateConfiguration(t *testing.T) {
 	const (
 		vmcpID      = "vmcp1oauth-url"
-		userID      = "user-oauth-url"
+		userID      = "2003"
 		componentID = "component-a"
 	)
 	vmcp, instance, component, unrelated := vmcpActionObjects(vmcpID, userID, componentID, false)
@@ -132,7 +113,7 @@ func TestGetOAuthURLVMCPResolvesAggregateConfiguration(t *testing.T) {
 func TestClearOAuthCredentialsVMCPUsesDeclaredRemoteComponents(t *testing.T) {
 	const (
 		vmcpID      = "vmcp1clear-oauth"
-		userID      = "user-clear-oauth"
+		userID      = "2004"
 		componentID = "component-a"
 	)
 	vmcp, instance, component, unrelated := vmcpActionObjects(vmcpID, userID, componentID, false)
@@ -161,7 +142,7 @@ func TestClearOAuthCredentialsVMCPUsesDeclaredRemoteComponents(t *testing.T) {
 func TestClearOAuthCredentialsVMCPComponentOnlyClearsThatComponent(t *testing.T) {
 	const (
 		vmcpID      = "vmcp1clear-component-oauth"
-		userID      = "user-clear-component-oauth"
+		userID      = "2005"
 		componentID = "component-a"
 		otherID     = "component-b"
 	)
@@ -180,7 +161,7 @@ func TestClearOAuthCredentialsVMCPComponentOnlyClearsThatComponent(t *testing.T)
 	manager, storage, gatewayClient := newVMCPActionSessionManager(t, vmcp, instance, component, other, unrelated)
 
 	for _, server := range []*v1.MCPServer{component, other} {
-		require.NoError(t, gatewayClient.ReplaceMCPOAuthToken(t.Context(), userID, server.Name, server.Spec.Manifest.RemoteConfig.URL, "", &oauth2.Config{}, &oauth2.Token{AccessToken: "token-" + server.Name}))
+		require.NoError(t, gatewayClient.ReplaceMCPOAuthToken(t.Context(), userID, server.Name, server.Spec.Manifest.RemoteConfig.URL, "", "", &oauth2.Config{}, &oauth2.Token{AccessToken: "token-" + server.Name}))
 	}
 
 	clearComponent := func(componentID string) (*recordingMCPServerTrigger, error) {
@@ -227,9 +208,9 @@ func TestClearOAuthCredentialsVMCPComponentOnlyClearsThatComponent(t *testing.T)
 	assert.Equal(t, []string{componentID}, authenticatedComponents())
 	assert.Equal(t, []string{system.DefaultNamespace + "/" + other.Name}, trigger.keys)
 
-	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), userID, other.Name, other.Spec.Manifest.RemoteConfig.URL)
+	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), userID, other.Name, other.Spec.Manifest.RemoteConfig.URL, "")
 	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
-	token, err := gatewayClient.GetMCPOAuthToken(t.Context(), userID, component.Name, component.Spec.Manifest.RemoteConfig.URL)
+	token, err := gatewayClient.GetMCPOAuthToken(t.Context(), userID, component.Name, component.Spec.Manifest.RemoteConfig.URL, "")
 	require.NoError(t, err)
 	assert.Equal(t, "token-"+component.Name, token.AccessToken)
 
@@ -239,10 +220,91 @@ func TestClearOAuthCredentialsVMCPComponentOnlyClearsThatComponent(t *testing.T)
 	assert.Equal(t, http.StatusNotFound, httpErr.Code)
 }
 
+// TestVMCPOAuthEndpointsWithAComponentMissingARequiredTunnel checks that a component that requires a tunnel it does
+// not have, whose connection is refused, does not fail the OAuth status or reset of the vMCP's other components, and
+// that a reset still deletes the token it saved before it required the tunnel.
+func TestVMCPOAuthEndpointsWithAComponentMissingARequiredTunnel(t *testing.T) {
+	const (
+		vmcpID      = "vmcp1tunnel-required-oauth"
+		userID      = "2006"
+		componentID = "component-a"
+		tunneledID  = "component-tunneled"
+	)
+	vmcp, instance, component, unrelated := vmcpActionObjects(vmcpID, userID, componentID, false)
+	tunneledComponent := vmcp.Spec.Manifest.Components[0]
+	tunneledComponent.ID = tunneledID
+	tunneledComponent.Name = tunneledID
+	tunneledComponent.MCPServerCatalogEntryID = "entry-tunneled"
+	vmcp.Spec.Manifest.Components = append(vmcp.Spec.Manifest.Components, tunneledComponent)
+	tunneled := component.DeepCopy()
+	tunneled.Name = "ms1component-tunneled"
+	tunneled.Spec.VMCPComponentID = tunneledID
+	tunneled.Spec.Manifest.Name = tunneledID
+	tunneled.Spec.Manifest.RemoteConfig = &types.RemoteRuntimeConfig{URL: "http://10.0.0.5/mcp", TunnelRequired: true}
+	syncedVMCPInstance(instance, vmcp)
+	manager, storage, gatewayClient := newVMCPActionSessionManager(t, vmcp, instance, component, tunneled, unrelated)
+
+	// The tunneled component's token was saved over the direct route, before the entry required a tunnel.
+	for _, server := range []*v1.MCPServer{component, tunneled} {
+		require.NoError(t, gatewayClient.ReplaceMCPOAuthToken(t.Context(), userID, server.Name, server.Spec.Manifest.RemoteConfig.URL, "", "", &oauth2.Config{}, &oauth2.Token{AccessToken: "token-" + server.Name}))
+	}
+
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/vmcps/"+vmcpID+"/oauth-status", nil)
+	statusReq.SetPathValue("vmcp_id", vmcpID)
+	statusRecorder := httptest.NewRecorder()
+	require.NoError(t, (&MCPHandler{mcpSessionManager: manager}).GetVMCPOAuthStatus(api.Context{
+		ResponseWriter: statusRecorder,
+		Request:        statusReq,
+		Storage:        storage,
+		GatewayClient:  gatewayClient,
+		User:           testUser(userID),
+	}))
+	var status vmcpOAuthStatus
+	require.NoError(t, json.Unmarshal(statusRecorder.Body.Bytes(), &status))
+	assert.Equal(t, []string{componentID}, status.AuthenticatedComponents)
+
+	clearOAuth := func(path string, componentID string) []string {
+		trigger := &recordingMCPServerTrigger{}
+		req := httptest.NewRequest(http.MethodDelete, path, nil)
+		req.SetPathValue("vmcp_id", vmcpID)
+		if componentID != "" {
+			req.SetPathValue("component_id", componentID)
+		}
+		recorder := httptest.NewRecorder()
+		require.NoError(t, (&MCPHandler{
+			mcpSessionManager: manager,
+			controllerBackend: trigger,
+		}).ClearOAuthCredentials(api.Context{
+			ResponseWriter: recorder,
+			Request:        req,
+			Storage:        storage,
+			GatewayClient:  gatewayClient,
+			User:           testUser(userID),
+		}))
+		assert.Equal(t, http.StatusNoContent, recorder.Code)
+		return trigger.keys
+	}
+	tokenExists := func(server *v1.MCPServer) bool {
+		_, err := gatewayClient.GetMCPOAuthToken(t.Context(), userID, server.Name, server.Spec.Manifest.RemoteConfig.URL, "")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false
+		}
+		require.NoError(t, err)
+		return true
+	}
+
+	assert.Equal(t, []string{system.DefaultNamespace + "/" + tunneled.Name}, clearOAuth("/api/vmcps/"+vmcpID+"/components/"+tunneledID+"/oauth", tunneledID))
+	assert.False(t, tokenExists(tunneled))
+	assert.True(t, tokenExists(component))
+
+	assert.ElementsMatch(t, []string{system.DefaultNamespace + "/" + component.Name, system.DefaultNamespace + "/" + tunneled.Name}, clearOAuth("/api/vmcps/"+vmcpID+"/oauth", ""))
+	assert.False(t, tokenExists(component))
+}
+
 func TestClearOAuthCredentialsVMCPComponentClearsTokenFromPreviousURL(t *testing.T) {
 	const (
 		vmcpID      = "vmcp1clear-moved-oauth"
-		userID      = "user-clear-moved-oauth"
+		userID      = "2006"
 		componentID = "component-a"
 	)
 	vmcp, instance, component, unrelated := vmcpActionObjects(vmcpID, userID, componentID, false)
@@ -250,8 +312,8 @@ func TestClearOAuthCredentialsVMCPComponentClearsTokenFromPreviousURL(t *testing
 
 	// The user authenticated before the component's URL changed. Token lookups
 	// still fall back to this token, so the reset must remove it too.
-	require.NoError(t, gatewayClient.ReplaceMCPOAuthToken(t.Context(), userID, component.Name, "https://old.example.com/mcp", "", &oauth2.Config{}, &oauth2.Token{AccessToken: "old-token"}))
-	_, err := gatewayClient.GetMCPOAuthToken(t.Context(), userID, component.Name, component.Spec.Manifest.RemoteConfig.URL)
+	require.NoError(t, gatewayClient.ReplaceMCPOAuthToken(t.Context(), userID, component.Name, "https://old.example.com/mcp", "", "", &oauth2.Config{}, &oauth2.Token{AccessToken: "old-token"}))
+	_, err := gatewayClient.GetMCPOAuthToken(t.Context(), userID, component.Name, component.Spec.Manifest.RemoteConfig.URL, "")
 	require.NoError(t, err)
 
 	req := httptest.NewRequest(http.MethodDelete, "/api/vmcps/"+vmcpID+"/components/"+componentID+"/oauth", nil)
@@ -270,7 +332,7 @@ func TestClearOAuthCredentialsVMCPComponentClearsTokenFromPreviousURL(t *testing
 	}))
 	assert.Equal(t, http.StatusNoContent, recorder.Code)
 
-	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), userID, component.Name, component.Spec.Manifest.RemoteConfig.URL)
+	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), userID, component.Name, component.Spec.Manifest.RemoteConfig.URL, "")
 	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
 }
 
@@ -296,7 +358,7 @@ func TestRevokeVMCPUserOAuthCredentialsScopesGrantAndFencesLateCallback(t *testi
 	}
 	for _, userID := range []string{targetUser, "other-user"} {
 		for _, mcpID := range []string{component.Name, sharedConnection.Name, "ms1other-vmcp"} {
-			require.NoError(t, gatewayClient.ReplaceMCPOAuthToken(t.Context(), userID, mcpID, "https://mcp.example/", "", &oauth2.Config{}, &oauth2.Token{AccessToken: userID + mcpID}))
+			require.NoError(t, gatewayClient.ReplaceMCPOAuthToken(t.Context(), userID, mcpID, "https://mcp.example/", "", "", &oauth2.Config{}, &oauth2.Token{AccessToken: userID + mcpID}))
 		}
 	}
 	const callbackState = "offboarding-pending-state"
@@ -321,33 +383,33 @@ func TestRevokeVMCPUserOAuthCredentialsScopesGrantAndFencesLateCallback(t *testi
 	var httpErr *types.ErrHTTP
 	require.ErrorAs(t, err, &httpErr)
 	assert.Equal(t, http.StatusForbidden, httpErr.Code)
-	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), targetUser, component.Name, "https://mcp.example/")
+	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), targetUser, component.Name, "https://mcp.example/", "")
 	require.NoError(t, err)
 
 	err = revoke(testUserWithRole("offboarding-admin", types.GroupAdmin), targetSubject)
 	require.ErrorAs(t, err, &httpErr)
 	assert.Equal(t, http.StatusForbidden, httpErr.Code)
-	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), targetUser, component.Name, "https://mcp.example/")
+	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), targetUser, component.Name, "https://mcp.example/", "")
 	require.NoError(t, err)
 
 	err = revoke(studioOffboardingAdmin(), targetUser)
 	require.ErrorAs(t, err, &httpErr)
 	assert.Equal(t, http.StatusNotFound, httpErr.Code)
-	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), targetUser, component.Name, "https://mcp.example/")
+	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), targetUser, component.Name, "https://mcp.example/", "")
 	require.NoError(t, err)
 
 	require.NoError(t, revoke(studioOffboardingAdmin(), targetSubject))
-	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), targetUser, component.Name, "https://mcp.example/")
+	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), targetUser, component.Name, "https://mcp.example/", "")
 	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
-	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), targetUser, sharedConnection.Name, "https://mcp.example/")
+	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), targetUser, sharedConnection.Name, "https://mcp.example/", "")
 	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
-	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), targetUser, "ms1other-vmcp", "https://mcp.example/")
+	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), targetUser, "ms1other-vmcp", "https://mcp.example/", "")
 	require.NoError(t, err)
-	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), "other-user", component.Name, "https://mcp.example/")
+	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), "other-user", component.Name, "https://mcp.example/", "")
 	require.NoError(t, err)
-	err = gatewayClient.ReplaceMCPOAuthToken(t.Context(), targetUser, component.Name, "https://mcp.example/", "", &oauth2.Config{}, &oauth2.Token{AccessToken: "late-callback"})
+	err = gatewayClient.ReplaceMCPOAuthToken(t.Context(), targetUser, component.Name, "https://mcp.example/", "", "", &oauth2.Config{}, &oauth2.Token{AccessToken: "late-callback"})
 	assert.ErrorIs(t, err, gatewayclient.ErrMCPOAuthConnectionRevoked)
-	err = gatewayClient.ReplaceMCPOAuthToken(t.Context(), targetUser, sharedConnection.Name, "https://mcp.example/", "", &oauth2.Config{}, &oauth2.Token{AccessToken: "late-callback"})
+	err = gatewayClient.ReplaceMCPOAuthToken(t.Context(), targetUser, sharedConnection.Name, "https://mcp.example/", "", "", &oauth2.Config{}, &oauth2.Token{AccessToken: "late-callback"})
 	assert.ErrorIs(t, err, gatewayclient.ErrMCPOAuthConnectionRevoked)
 	err = gatewayClient.CommitMCPOAuthPendingStateToken(t.Context(), pending, "", &oauth2.Config{}, &oauth2.Token{AccessToken: "late-callback"})
 	assert.ErrorIs(t, err, gatewayclient.ErrMCPOAuthConnectionRevoked)
@@ -361,7 +423,7 @@ func TestRevokeVMCPUserOAuthCredentialsReportsMissingConnection(t *testing.T) {
 	targetUser := seedStudioOffboardingUser(t, gatewayClient, "studio-departing-user")
 	vmcp, _, _, _ := vmcpActionObjects("vmcp1missing-connection", targetUser, "component-a", false)
 	require.NoError(t, storage.Create(t.Context(), vmcp))
-	require.NoError(t, gatewayClient.ReplaceMCPOAuthToken(t.Context(), targetUser, "msi1orphan", "https://mcp.example/", "", &oauth2.Config{}, &oauth2.Token{AccessToken: "orphan"}))
+	require.NoError(t, gatewayClient.ReplaceMCPOAuthToken(t.Context(), targetUser, "msi1orphan", "https://mcp.example/", "", "", &oauth2.Config{}, &oauth2.Token{AccessToken: "orphan"}))
 	req := httptest.NewRequest(http.MethodDelete, "/api/vmcps/"+vmcp.Name+"/users/studio-departing-user/oauth", nil)
 	req.SetPathValue("vmcp_id", vmcp.Name)
 	req.SetPathValue("user_id", "studio-departing-user")
@@ -375,7 +437,7 @@ func TestRevokeVMCPUserOAuthCredentialsReportsMissingConnection(t *testing.T) {
 	var httpErr *types.ErrHTTP
 	require.ErrorAs(t, err, &httpErr)
 	assert.Equal(t, http.StatusNotFound, httpErr.Code)
-	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), targetUser, "msi1orphan", "https://mcp.example/")
+	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), targetUser, "msi1orphan", "https://mcp.example/", "")
 	require.NoError(t, err)
 }
 
@@ -386,7 +448,7 @@ func TestRevokeVMCPUserOAuthCredentialsKeepsAnotherProviderSubject(t *testing.T)
 	for _, object := range []kclient.Object{vmcp, instance, component} {
 		require.NoError(t, storage.Create(t.Context(), object))
 	}
-	require.NoError(t, gatewayClient.ReplaceMCPOAuthToken(t.Context(), targetUser, component.Name, "https://mcp.example/", "", &oauth2.Config{}, &oauth2.Token{AccessToken: "other-provider-grant"}))
+	require.NoError(t, gatewayClient.ReplaceMCPOAuthToken(t.Context(), targetUser, component.Name, "https://mcp.example/", "", "", &oauth2.Config{}, &oauth2.Token{AccessToken: "other-provider-grant"}))
 	req := httptest.NewRequest(http.MethodDelete, "/api/vmcps/"+vmcp.Name+"/users/same-subject/oauth", nil)
 	req.SetPathValue("vmcp_id", vmcp.Name)
 	req.SetPathValue("user_id", "same-subject")
@@ -400,7 +462,7 @@ func TestRevokeVMCPUserOAuthCredentialsKeepsAnotherProviderSubject(t *testing.T)
 	var httpErr *types.ErrHTTP
 	require.ErrorAs(t, err, &httpErr)
 	assert.Equal(t, http.StatusNotFound, httpErr.Code)
-	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), targetUser, component.Name, "https://mcp.example/")
+	_, err = gatewayClient.GetMCPOAuthToken(t.Context(), targetUser, component.Name, "https://mcp.example/", "")
 	require.NoError(t, err)
 }
 
@@ -438,7 +500,7 @@ func TestRevokeVMCPUserOAuthCredentialsResolvesGenericOAuthSubjectUnderAdminIssu
 			for _, object := range []kclient.Object{vmcp, instance, component} {
 				require.NoError(t, storage.Create(t.Context(), object))
 			}
-			require.NoError(t, gatewayClient.ReplaceMCPOAuthToken(t.Context(), grantUser, component.Name, "https://mcp.example/", "", &oauth2.Config{}, &oauth2.Token{AccessToken: "grant"}))
+			require.NoError(t, gatewayClient.ReplaceMCPOAuthToken(t.Context(), grantUser, component.Name, "https://mcp.example/", "", "", &oauth2.Config{}, &oauth2.Token{AccessToken: "grant"}))
 
 			extra := map[string][]string{
 				"auth_provider_name":      {gatewaytypes.GenericOAuthAuthProviderName},
@@ -470,7 +532,7 @@ func TestRevokeVMCPUserOAuthCredentialsResolvesGenericOAuthSubjectUnderAdminIssu
 				require.NoError(t, err)
 			}
 
-			_, err = gatewayClient.GetMCPOAuthToken(t.Context(), grantUser, component.Name, "https://mcp.example/")
+			_, err = gatewayClient.GetMCPOAuthToken(t.Context(), grantUser, component.Name, "https://mcp.example/", "")
 			if tt.wantRevoked {
 				assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
 			} else {
@@ -657,7 +719,7 @@ func vmcpActionObjects(vmcpID, userID, componentID string, staticOAuth bool) (*v
 // performs for an instance without saved configuration. Call it again after
 // changing the vMCP's components.
 func syncedVMCPInstance(instance *v1.VMCPInstance, vmcp *v1.VMCP) *v1.VMCPInstance {
-	enabled := vmcpconfig.EnabledComponents(&kuser.DefaultInfo{UID: instance.Spec.UserID}, *vmcp, vmcpconfig.ComponentsForInstance(*vmcp, *instance))
+	enabled := vmcpconfig.EnabledComponents(principaltest.AsUser(&kuser.DefaultInfo{UID: instance.Spec.UserID}), *vmcp, vmcpconfig.ComponentsForInstance(*vmcp, *instance))
 	instance.Status.ConfigurationCheckHash = vmcpconfig.ConfigurationCheckHash(enabled, "")
 	return instance
 }
@@ -669,10 +731,21 @@ func (r *recordingMCPServerTrigger) Trigger(_ context.Context, _ schema.GroupVer
 
 func newVMCPActionSessionManager(t *testing.T, objects ...kclient.Object) (*mcp.SessionManager, kclient.WithWatch, *gatewayclient.Client) {
 	t.Helper()
+	return newVMCPActionSessionManagerWithScheme(t, storagescheme.Scheme, objects...)
+}
+
+func newVMCPActionSessionManagerWithScheme(t *testing.T, scheme *runtime.Scheme, objects ...kclient.Object) (*mcp.SessionManager, kclient.WithWatch, *gatewayclient.Client) {
+	t.Helper()
 
 	storageClient := &vmcpActionInitialEventsClient{WithWatch: clientfake.NewClientBuilder().
-		WithScheme(storagescheme.Scheme).
+		WithScheme(scheme).
 		WithStatusSubresource(&v1.MCPServerInstance{}).
+		WithIndex(&v1.MCPServerInstance{}, "spec.mcpServerName", func(obj kclient.Object) []string {
+			return []string{obj.(*v1.MCPServerInstance).Spec.MCPServerName}
+		}).
+		WithIndex(&v1.MCPServerInstance{}, "spec.userID", func(obj kclient.Object) []string {
+			return []string{obj.(*v1.MCPServerInstance).Spec.UserID}
+		}).
 		WithIndex(&v1.MCPServerInstance{}, "spec.vmcpInstanceID", func(obj kclient.Object) []string { return []string{obj.(*v1.MCPServerInstance).Spec.VMCPInstanceID} }).
 		WithIndex(&v1.MCPServer{}, "spec.vmcpID", func(obj kclient.Object) []string { return []string{obj.(*v1.MCPServer).Spec.VMCPID} }).
 		WithIndex(&v1.VMCPInstance{}, "spec.userID", func(obj kclient.Object) []string {
@@ -718,6 +791,8 @@ func newVMCPActionSessionManager(t *testing.T, objects ...kclient.Object) (*mcp.
 		storageClient,
 		gatewayClient,
 		system.DefaultNamespace,
+		nil,
+		nil,
 		nil,
 	)
 	require.NoError(t, err)
@@ -822,12 +897,12 @@ func TestSharedVMCPConnectionsPreserveSameUserConfiguration(t *testing.T) {
 	var previousScope string
 	for _, i := range []int{0, 1, 0} {
 		instance := []*v1.VMCPInstance{first, second}[i]
-		cfg, err := manager.ServerConfigForVMCP(t.Context(), instance.Name, &kuser.DefaultInfo{UID: instance.Spec.UserID})
+		cfg, err := manager.ServerConfigForVMCP(t.Context(), instance.Name, principaltest.AsUser(&kuser.DefaultInfo{UID: instance.Spec.UserID}))
 		require.NoError(t, err)
 		require.Equal(t, instance.Name, cfg.MCPServerName)
 		require.Equal(t, connections[i].Name, cfg.Components[0].ConnectID())
 		require.Equal(t, system.LocalMCPConnectURL(connections[i].Name, 8080), mcp.MMMCPConfig(cfg, nil).Servers[0].URL)
-		id, resolved, componentConfig, err := manager.ServerForActionWithConnectID(t.Context(), connections[i].Name, &kuser.DefaultInfo{UID: instance.Spec.UserID})
+		id, resolved, componentConfig, err := manager.ServerForActionWithConnectID(t.Context(), connections[i].Name, principaltest.AsUser(&kuser.DefaultInfo{UID: instance.Spec.UserID}))
 		require.NoError(t, err)
 		require.Equal(t, connections[i].Name, id)
 		require.Equal(t, server.Name, resolved.Name)
@@ -838,7 +913,7 @@ func TestSharedVMCPConnectionsPreserveSameUserConfiguration(t *testing.T) {
 		}
 		previousScope = componentConfig.Scope
 	}
-	_, _, _, err := manager.ServerForActionWithConnectID(t.Context(), connections[0].Name, &kuser.DefaultInfo{UID: "other"})
+	_, _, _, err := manager.ServerForActionWithConnectID(t.Context(), connections[0].Name, principaltest.AsUser(&kuser.DefaultInfo{UID: "other"}))
 	require.Error(t, err)
 
 	// Revoking the policy must remove projected secrets, including values cached in Config.

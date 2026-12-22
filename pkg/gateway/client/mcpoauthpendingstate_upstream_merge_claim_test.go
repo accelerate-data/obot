@@ -70,7 +70,7 @@ func TestCommitMCPOAuthPendingStateTokenKeepsUpstreamChallenge(t *testing.T) {
 
 		require.NoError(t, client.CommitMCPOAuthPendingStateToken(t.Context(), pending, pending.OAuthAuthRequestID, conf, &oauth2.Token{AccessToken: "access"}))
 
-		stored, err := client.GetMCPOAuthToken(t.Context(), "user", "component", "https://provider/mcp")
+		stored, err := client.GetMCPOAuthToken(t.Context(), "user", "component", "https://provider/mcp", "")
 		require.NoError(t, err)
 		require.Equal(t, "challenge", stored.UpstreamChallenge)
 	})
@@ -86,7 +86,7 @@ func TestCommitMCPOAuthPendingStateTokenKeepsUpstreamChallenge(t *testing.T) {
 
 		require.NoError(t, c.CommitMCPOAuthPendingStateToken(t.Context(), pending, pending.OAuthAuthRequestID, conf, &oauth2.Token{AccessToken: "access"}))
 
-		stored, err := c.GetMCPOAuthToken(t.Context(), fenceTestUser, fenceTestMCPID, fenceTestURL)
+		stored, err := c.GetMCPOAuthToken(t.Context(), fenceTestUser, fenceTestMCPID, fenceTestURL, "")
 		require.NoError(t, err)
 		require.Equal(t, "challenge", stored.UpstreamChallenge)
 	})
