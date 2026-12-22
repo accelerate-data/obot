@@ -30,6 +30,7 @@ on:
 
 jobs:
   lint:
+    if: github.repository == 'accelerate-data/obot'
     runs-on: ubuntu-latest
 
     steps:
@@ -102,6 +103,7 @@ jobs:
         run: make no-changes
 
   test:
+    if: github.repository == 'accelerate-data/obot'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code

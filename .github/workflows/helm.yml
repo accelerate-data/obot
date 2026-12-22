@@ -25,6 +25,7 @@ on:
 
 jobs:
   lint:
+    if: github.repository == 'accelerate-data/obot'
     runs-on: ubuntu-latest
 
     steps:
@@ -88,6 +89,7 @@ jobs:
             --set 'extraVolumeMounts[0].mountPath=/somewhere-else'
 
   build:
+    if: github.repository == 'accelerate-data/obot'
     runs-on: ubuntu-latest
 
     steps:

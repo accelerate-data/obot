@@ -22,6 +22,7 @@ concurrency:
 jobs:
   resolve:
     name: Resolve version
+    if: github.repository == 'accelerate-data/obot'
     runs-on: ubuntu-latest
     outputs:
       versioned_tag: ${{ steps.resolve.outputs.versioned_tag }}
@@ -78,6 +79,7 @@ jobs:
 
   build:
     name: Build (${{ matrix.arch }})
+    if: github.repository == 'accelerate-data/obot'
     needs: resolve
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60

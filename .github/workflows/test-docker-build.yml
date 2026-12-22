@@ -13,6 +13,7 @@ env:
 
 jobs:
   build:
+    if: github.repository == 'accelerate-data/obot'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code

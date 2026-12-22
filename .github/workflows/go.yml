@@ -16,6 +16,7 @@ on:
 jobs:
   lint:
     name: lint-go
+    if: github.repository == 'accelerate-data/obot'
     runs-on: ubuntu-latest
 
     steps:

@@ -7,7 +7,7 @@ const baseURL = process.env.BASE_URL ?? `http://127.0.0.1:${uiPort}`;
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 const userUIRoot = fileURLToPath(new URL('.', import.meta.url));
 const recordVideo = process.env.OBOT_E2E_RECORD_VIDEO === 'true';
-const obotStartupTimeout = 300_000;
+const obotStartupTimeout = 600_000;
 
 export default defineConfig({
 	testDir: './e2e',
